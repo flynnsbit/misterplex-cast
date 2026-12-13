@@ -37,6 +37,7 @@
 #include "spelunkr/dead_run.hpp"
 #include "spelunkr/fe.hpp"
 #include "spelunkr/backwhen.hpp"
+#include "spelunkr/timetable.hpp"
 #include "spelunkr/header_cache.hpp"
 #include "spelunkr/header_cache_avio.hpp"
 #include "spelunkr/neighbor_prefetch.hpp"
@@ -2323,10 +2324,18 @@ int main(int argc, char** argv) {
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     };
+    // Protected by tvMu. A zap or Stop invalidates the scheduled transition.
+    uint64_t rowGeneration = 0;
+    int64_t rowEndMs = 0;
+    misterplex::spelunkr::DayPaths dayPaths;
+    std::string indexDay, attemptedDay;
+    int64_t refreshIndexMs = 0;
     auto fetchBroadcast = [](const std::string& rel, std::string& body, int& status,
                              const std::function<bool()>& cancelled) -> bool {
             misterplex::TlsVerifiedRequest q;
             q.url = std::string(misterplex::spelunkr::kBroadcastBase) + rel;
+            q.followRedirects = false;
+            q.headers.emplace_back("User-Agent", "MiSTerPlex/2.1 (MiSTer; unofficial; +https://spelunkr.tv)");
             q.maxBody = 2u << 20;
             q.timeoutSec = 8;
             q.cancelled = cancelled;
@@ -2336,41 +2345,73 @@ int main(int argc, char** argv) {
             return r.transportOk && r.status == 200 && !r.cancelled;
         };
         auto ensureManifest = [&](int idx, const std::function<bool()>& cancelled) -> bool {
-            std::string rel;
-            std::string chId;
+            using namespace misterplex::spelunkr;
+            const int64_t now = spelunkrNowMs();
+            const std::string day = utcDay(now);
+            std::string id;
+            bool refresh;
             {
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
                 if (!tvSess || idx < 0 || idx >= static_cast<int>(tvSess->lineup.channels.size()))
                     return false;
-                if (tvSess->hasManifest(idx)) {
-                    std::fprintf(stderr, "misterplexd: spelunkr: manifest cache-hit idx=%d\n", idx);
-                    return true;
-                }
-                const misterplex::spelunkr::VersionPtr* ver =
-                    misterplex::spelunkr::currentVersion(tvSess->lineup.channels[static_cast<size_t>(idx)]);
-                if (!ver)
-                    return false;
-                chId = tvSess->lineup.channels[static_cast<size_t>(idx)].id;
-                rel = ver->manifest;
-                if (rel.rfind("backwhen:", 0) == 0)
-                    return false;  // preloaded Back When manifest missing
+                const auto& ch = tvSess->lineup.channels[idx];
+                if (ch.section == kBackWhenSection)
+                    return tvSess->hasManifest(idx);
+                id = ch.id;
+                refresh = attemptedDay != day || zapSteadyMs() >= refreshIndexMs;
             }
-            std::fprintf(stderr, "misterplexd: spelunkr: manifest fetch idx=%d rel=%s\n", idx, rel.c_str());
+            // The guide and tune worker may race. Never hold tvMu during HTTPS.
             std::string body;
-            int st = 0;
-            if (!fetchBroadcast(rel, body, st, cancelled)) {
-                std::fprintf(stderr, "misterplexd: SPELUNKR manifest failed status=%d idx=%d\n", st, idx);
-                return false;
+            int status = 0;
+            if (refresh) {
+                DayPaths paths;
+                const bool ok = fetchBroadcast("timetable.json", body, status, cancelled) &&
+                                parseDayPaths(body, day, paths);
+                if (cancelled())
+                    return false;
+                std::lock_guard<std::recursive_mutex> lock(tvMu);
+                if (day != utcDay(spelunkrNowMs()))
+                    return false;
+                attemptedDay = day;
+                if (ok) {
+                    dayPaths.swap(paths);
+                    indexDay = day;
+                }
+                refreshIndexMs = zapSteadyMs() + (ok ? 300000 : 30000);
             }
-            misterplex::spelunkr::Manifest man;
-            if (!misterplex::spelunkr::parseManifest(body, man))
+            std::string path;
+            {
+                std::lock_guard<std::recursive_mutex> lock(tvMu);
+                const auto entry = dayPaths.find(id);
+                if (!tvSess)
+                    return false;
+                if (indexDay != day || entry == dayPaths.end()) {
+                    // A cached row may legitimately straddle UTC midnight.
+                    const int dest = channelIndexById(tvSess->lineup, id);
+                    return tvSess->hasManifest(dest) &&
+                           nowPlayingOrFirst(tvSess->lineup.channels[dest], tvSess->mans[dest], now).ok;
+                }
+                path = entry->second;
+                const int dest = channelIndexById(tvSess->lineup, id);
+                if (tvSess->hasManifest(dest) && tvSess->mans[dest].dayPath == path)
+                    return true;
+            }
+            Manifest man;
+            const bool ok = fetchBroadcast(path, body, status, cancelled) &&
+                            parseTimetableDay(body, id, path, now, man);
+            if (cancelled())
                 return false;
             std::lock_guard<std::recursive_mutex> lock(tvMu);
-            if (!tvSess)
+            if (!tvSess || day != utcDay(spelunkrNowMs()))
                 return false;
-            const int dest = misterplex::spelunkr::channelIndexById(tvSess->lineup, chId);
+            const int dest = channelIndexById(tvSess->lineup, id);
             if (dest < 0)
                 return false;
+            if (!ok || dayPaths.find(id) == dayPaths.end() || dayPaths.at(id) != path) {
+                std::fprintf(stderr, "misterplexd: timetable unavailable %s status=%d\n", path.c_str(), status);
+                return tvSess->hasManifest(dest) &&
+                       nowPlayingOrFirst(tvSess->lineup.channels[dest], tvSess->mans[dest], now).ok;
+            }
             return tvSess->setManifest(dest, std::move(man));
         };
         auto formatGuideClock = []() -> std::string {
@@ -2945,6 +2986,24 @@ int main(int argc, char** argv) {
                 tryingIdent = misterplex::spelunkr::ItemIdent::from(np);
                 currentItem.store(np.itemIndex);
             }
+            if (np0.timetable) {
+                std::lock_guard<std::recursive_mutex> lock(tvMu);
+                if (!tvCurrent())
+                    return;
+                // An Archive lookup or a failed-item fallback can outlast a
+                // short commercial. Always return to air at the live boundary.
+                rowGeneration = gen;
+                rowEndMs = np0.endMs;
+            }
+            if (np.card) {
+                player.stop();
+                std::lock_guard<std::recursive_mutex> lock(tvMu);
+                if (!cancelled() && tvCurrent()) {
+                    player.clearSpelunkrPending(gen);
+                    player.showSpelunkrBanner("CH " + std::to_string(np.dial), np.channelName, np.title, false);
+                }
+                return;
+            }
             if (np.unsupported || (np.url.empty() && np.ok)) {
                 const std::string why = !np.unsupportedReason.empty() ? np.unsupportedReason : "UNSUPPORTED";
                 if (tvCurrent())
@@ -3198,8 +3257,19 @@ int main(int argc, char** argv) {
             zapRestartExtraMs->store(0, std::memory_order_relaxed);
             prefetchInFlight = true;
             // reviewer N9: backwhen Pluto startUnix=1 → huge schedule offset; never seek /yt-live.ts.
+            // Include time spent resolving the Archive locator. Keep a fallback
+            // item's own start when the scheduled recording is unavailable.
+            if (np.timetable && np.itemIndex == np0.itemIndex) {
+                const auto now = spelunkrNowMs();
+                if (now >= np0.endMs)
+                    return;  // the main-loop timer posts a fresh tune
+                if (now >= np0.startMs) {
+                    np.offsetMs = now - np0.startMs;
+                    np.remainingMs = np0.endMs - now;
+                }
+            }
             const int64_t spelunkrOpenMs =
-                misterplex::spelunkr::pluto_live::plutoSpelunkrOpenStartMs(np.url, np.offsetMs);
+                misterplex::spelunkr::pluto_live::plutoSpelunkrOpenStartMs(np.url, np.seekMs());
             auto prefetched = player.prefetchSpelunkr(
                 np.url, spelunkrOpenMs, archiveHttpHeaders(),
                 [&] { return cancelled() || !tvCurrent(); }, prefetchFail, prefetchTimedOut,
@@ -3472,7 +3542,7 @@ int main(int argc, char** argv) {
                 spelunkrPlayFailedSkips.store(misterplex::spelunkr::sharedSkipBudget(req), std::memory_order_release);
                 spelunkrPlayGen.store(gen, std::memory_order_release);
                 // In-place restart (warm partial resume) re-enters this loop; open offset must match prefetch.
-                played = player.play(np.url, spelunkrOpenMs, archiveHttpHeaders(), np.durationMs, gen, gateCtx,
+                played = player.play(np.url, spelunkrOpenMs, archiveHttpHeaders(), np.fileBaseMs + np.durationMs, gen, gateCtx,
                                      std::move(prefetched));
                 if (played)
                     spelunkrFirstPicture.arm(gen, zapSteadyMs(), misterplex::spelunkr::sharedSkipBudget(req));
@@ -3676,16 +3746,29 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::recursive_mutex> lock(tvMu);
                     return tvStopping || g_stop.load();
                 };
-                const int count = static_cast<int>(tvSess->lineup.channels.size());
-                for (int i = 0; i < count && !cancelled(); ++i) {
-                    while (spelunkrPlayJobsInFlight.load(std::memory_order_acquire) > 0 && !cancelled())
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    if (cancelled())
-                        break;
-                    if (!ensureManifest(i, cancelled) && !cancelled())
-                        std::fprintf(stderr, "misterplexd: spelunkr guide channel %d unavailable\n", i);
-                    if (!cancelled())
-                        publishGuide();
+                while (!cancelled()) {
+                    const auto day = misterplex::spelunkr::utcDay(spelunkrNowMs());
+                    int count;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        count = static_cast<int>(tvSess->lineup.channels.size());
+                    }
+                    for (int i = 0; i < count && !cancelled(); ++i) {
+                        while (spelunkrPlayJobsInFlight.load(std::memory_order_acquire) > 0 && !cancelled())
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        if (cancelled())
+                            return;
+                        if (!ensureManifest(i, cancelled) && !cancelled())
+                            std::fprintf(stderr, "misterplexd: spelunkr guide channel %d unavailable\n", i);
+                        if (!cancelled())
+                            publishGuide();
+                    }
+                    for (int i = 0; i < 1200 && !cancelled(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        if (day != misterplex::spelunkr::utcDay(spelunkrNowMs()) || zapSteadyMs() >= refreshIndexMs)
+                            break;
+                    }
                 }
             });
             if (misterplex::spelunkr::backWhenSectionWanted()) {
@@ -7355,10 +7438,27 @@ int main(int argc, char** argv) {
                     player.adBreakEvent(2);
                 }
             }
+            // The recording may continue beyond a tape or commercial slice.
+            // Rejoin by wall clock even when no container EOF will arrive.
+            {
+                std::lock_guard<std::recursive_mutex> lock(tvMu);
+                if (open && !tvStopping && tvSess->tv.current(rowGeneration) &&
+                    spelunkrNowMs() >= rowEndMs && tvSess->hasManifest(tvSess->tv.index())) {
+                    const int idx = tvSess->tv.index();
+                    const auto gen = tvSess->tv.bumpGeneration();
+                    auto r = misterplex::spelunkr::playRequestFor(tvSess->lineup, gen, idx);
+                    player.beginSpelunkrTune(gen, "CH " + std::to_string(r.dial), tvSess->lineup.channels[idx].name);
+                    publishBannerMeta(idx);
+                    playQ.post(std::move(r));
+                }
+            }
             // Consume EOF handoff off the play thread (browse-lane P1-2 / P2-2).
             if (const uint64_t eofG = spelunkrEofGen.exchange(0)) {
               std::lock_guard<std::recursive_mutex> lock(tvMu);
-              if (!tvStopping && tvSess && tvSess->tv.current(eofG)) {
+              if (eofG == rowGeneration && tvSess->tv.current(eofG) &&
+                  rowEndMs - spelunkrNowMs() <= misterplex::spelunkr::kEofReplaySlackMs) {
+                // The row timer above handles a slightly early EOF.
+              } else if (!tvStopping && tvSess && tvSess->tv.current(eofG)) {
                 const int idx = tvSess->tv.index();
                 if (idx >= 0 && idx < static_cast<int>(tvSess->lineup.channels.size())) {
                   auto r = misterplex::spelunkr::advanceAfterEof(

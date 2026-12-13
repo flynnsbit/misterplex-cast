@@ -1,5 +1,5 @@
 #pragma once
-// Public Spelunkr broadcast feed (spelunkr.tv/broadcast/). No supabase. No Origin spoof.
+// Public Spelunkr broadcast feed (data.spelunkr.tv/). No supabase. No Origin spoof.
 // Item filename is `file` (happy-trees) or `mp4` (saturday-morning). Both are observed.
 
 #include "gcast/mini_json.hpp"
@@ -18,7 +18,7 @@ namespace misterplex {
 namespace spelunkr {
 
 inline constexpr const char* kBroadcastOrigin = "https://spelunkr.tv";
-inline constexpr const char* kBroadcastBase = "https://spelunkr.tv/broadcast/";
+inline constexpr const char* kBroadcastBase = "https://data.spelunkr.tv/";
 inline constexpr const char* kArchiveDownload = "https://archive.org/download/";
 inline constexpr const char* kArchiveMetadata = "https://archive.org/metadata/";
 // Empty ffmpeg UA → archive.org 400. Lavf is what host ffprobe sends.
@@ -432,6 +432,8 @@ struct Item {
     int durationSec = 0;
     std::string title;
     std::string year;
+    // Published row times and offset within the original recording.
+    int64_t rowStartMs = 0, rowLengthMs = 0, fileBaseMs = 0;
     // Back When absolute-clock fields (0 / empty = unused; Spelunkr cycle model).
     int64_t startUnix = 0;
     int64_t endUnix = 0;
@@ -447,6 +449,7 @@ struct Manifest {
     std::string channel;
     int version = 0;
     bool absoluteClock = false;  // Back When s/e unix times, not cycle/startIndex
+    std::string dayPath;  // immutable Spelunkr timetable cache key
     std::vector<Item> items;
 };
 
