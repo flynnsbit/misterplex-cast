@@ -1,6 +1,7 @@
 // g++ -std=c++17 -Ihost -Iarm/misterplexd tests/unit/test_spelunkr_timetable.cpp -o /tmp/timetable && /tmp/timetable
 #include "spelunkr/music.hpp"
 #include "spelunkr/fe.hpp"
+#include "spelunkr/guide_timeline.hpp"
 #include <cassert>
 
 using namespace misterplex::spelunkr;
@@ -176,5 +177,12 @@ int main() {
     assert(second.now.ok && second.now.seekMs() == 1234 && !second.now.timetable);
     assert(!nowPlayingOrFirst(other, bw, midnight + 60000).ok);
     assert(second.now.scheduledSeekAt(midnight + 1234) == -1);
-    assert(session.guideRows(midnight)[0].progressPct == 12);
+    for (int offset : {0, 900, 3000, 8000}) {
+        auto info = bannerRow(c, m, midnight + offset);
+        assert(info.nextTitle == "B");
+        assert(bannerRow(c, m, midnight + offset, nullptr, &first.now).nextTitle == "B");
+    }
+    assert(bannerRow(c, m, midnight).progressPct == 12);
+    assert(bannerRow(c, m, midnight + 11000).nextTitle.empty());
+    assert(skipToNextItem(c, m, first.now, midnight).commercial);
 }

@@ -2513,50 +2513,31 @@ int main(int argc, char** argv) {
             player.setSpelunkrGuideOverlay(session.guideOpen, session.guideCursor, session.guideViewStart,
                                            std::move(rows), session.guideOpen ? misterplex::owenb_osd::guideTime(now) : "");
         };
-        // Caller holds tvMu and has verified the active station card.
-        auto showStationInfo = [&](int curIdx) {
-            // Skip intervening ads and cards in the banner's Next field.
-            const auto& ch = tvSess->lineup.channels[curIdx];
-            const auto now = spelunkrNowMs();
-            int64_t refresh = now + 15000;
-            const auto info = misterplex::spelunkr::timelineRow(
-                ch, tvSess->mans[curIdx], now, 0, refresh, false, extraGuideDay(curIdx));
-            player.showSpelunkrBanner("CH " + std::to_string(ch.dial), ch.name, info.nowTitle);
+        // Caller holds tvMu and has verified the channel index.
+        auto bannerFor = [&](int idx, const misterplex::spelunkr::NowPlaying* tuned = nullptr) {
+            const auto& ch = tvSess->lineup.channels[idx];
+            if (!tvSess->hasManifest(idx))
+                return misterplex::owenb_osd::formatSpelunkrGuideRow(ch.section, ch.dial, ch.name, "");
+            return misterplex::spelunkr::bannerRow(ch, tvSess->mans[idx], spelunkrNowMs(), extraGuideDay(idx), tuned);
+        };
+        auto setBannerMeta = [&](const misterplex::owenb_osd::FormattedGuideRow& info) {
             player.setSpelunkrBannerMeta(info.source, info.nextTitle, info.remainingMin,
                                          info.progressPct, formatGuideClock());
         };
-        auto publishBannerMeta = [&](int chIdx, const misterplex::spelunkr::NowPlaying* npOpt = nullptr) {
-            misterplex::owenb_osd::GuideSource src = misterplex::owenb_osd::GuideSource::None;
-            std::string nextTitle;
-            int remainingMin = -1;
-            int progressPct = -1;
+        auto showChannelInfo = [&](int idx) {
+            const auto info = bannerFor(idx);
+            player.showSpelunkrBanner("CH " + info.dial, info.channelName,
+                                       info.nowTitle.empty() ? info.channelName : info.nowTitle, false);
+            setBannerMeta(info);
+        };
+        auto publishBannerMeta = [&](int idx, const misterplex::spelunkr::NowPlaying* tuned = nullptr) {
+            misterplex::owenb_osd::FormattedGuideRow info;
             {
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
-                if (tvSess && chIdx >= 0 && chIdx < static_cast<int>(tvSess->lineup.channels.size())) {
-                    const auto& ch = tvSess->lineup.channels[static_cast<size_t>(chIdx)];
-                    src = misterplex::owenb_osd::guideSourceFromSection(ch.section);
-                    if (tvSess->hasManifest(chIdx)) {
-                        const int64_t nowMs = spelunkrNowMs();
-                        const auto& man = tvSess->mans[static_cast<size_t>(chIdx)];
-                        const misterplex::spelunkr::NowPlaying cur =
-                            (npOpt && npOpt->ok) ? *npOpt
-                                                 : misterplex::spelunkr::nowPlayingOrFirst(ch, man, nowMs);
-                        if (cur.ok) {
-                            if (cur.durationMs > 0) {
-                                const int64_t durMs = cur.durationMs;
-                                const int64_t offMs = std::clamp<int64_t>(cur.offsetMs, 0, durMs);
-                                const int64_t remMs = std::max<int64_t>(0, durMs - offMs);
-                                remainingMin = static_cast<int>(remMs / 60000);
-                                progressPct = static_cast<int>((offMs * 100) / durMs);
-                            }
-                            const auto nxt = misterplex::spelunkr::skipToNextItem(ch, man, cur, nowMs);
-                            if (nxt.ok && nxt.itemIndex != cur.itemIndex)
-                                nextTitle = nxt.title;
-                        }
-                    }
-                }
+                if (tvSess && idx >= 0 && idx < static_cast<int>(tvSess->lineup.channels.size()))
+                    info = bannerFor(idx, tuned);
             }
-            player.setSpelunkrBannerMeta(src, nextTitle, remainingMin, progressPct, formatGuideClock());
+            setBannerMeta(info);
         };
         auto archiveHttpHeaders = []() -> std::string {
             return std::string("User-Agent: ") + misterplex::spelunkr::kArchiveUserAgent + "\r\n";
@@ -3142,7 +3123,7 @@ int main(int argc, char** argv) {
                     lastSlide.clear();
                     updateStationCard(spelunkrNowMs());
                     if (req.viewerTune && tvSess->hasManifest(tvSess->tv.index()))
-                        showStationInfo(tvSess->tv.index());
+                        showChannelInfo(tvSess->tv.index());
                 }
 #if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
                 playJobInFlightGuard.release();  // allow guide refresh while the card is on air
@@ -3833,17 +3814,8 @@ int main(int argc, char** argv) {
                         return;
                     }
                     const int curIdx = tvSess->tv.index();
-                    if (stationCard.card && tvSess->tv.current(rowGeneration) && tvSess->hasManifest(curIdx)) {
-                        showStationInfo(curIdx);
-                        return;
-                    }
-                    const auto rows = tvSess->guideRows(spelunkrNowMs());
-                    if (curIdx >= 0 && curIdx < static_cast<int>(rows.size())) {
-                        const auto& g = rows[static_cast<size_t>(curIdx)];
-                        player.showSpelunkrBanner("CH " + std::to_string(g.dial), g.name,
-                                                  g.nowTitle.empty() ? g.name : g.nowTitle, false);
-                        player.setSpelunkrBannerMeta(misterplex::owenb_osd::guideSourceFromSection(g.section),
-                                                     g.nextTitle, g.remainingMin, g.progressPct, formatGuideClock());
+                    if (curIdx >= 0 && curIdx < static_cast<int>(tvSess->lineup.channels.size())) {
+                        showChannelInfo(curIdx);
                     } else {
                         tvSess->toggleGuide(player.spelunkrGuidePageRows());
                         publishGuide();

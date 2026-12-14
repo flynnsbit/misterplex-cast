@@ -224,4 +224,27 @@ inline owenb_osd::FormattedGuideRow timelineRow(const Channel& channel, const Ma
     row.track = std::move(track);
     return row;
 }
+
+// Banners describe the next show. Playback still advances through every ad.
+inline owenb_osd::FormattedGuideRow bannerRow(const Channel& ch, const Manifest& man, int64_t now,
+                                              const GuideDay* extra = nullptr, const NowPlaying* tuned = nullptr) {
+    if (!man.dayPath.empty()) {
+        int64_t refresh = now + 15000;
+        return timelineRow(ch, man, now, 0, refresh, false, extra);
+    }
+    // Legacy streams and Back When may lack timetable rows.
+    auto row = owenb_osd::formatSpelunkrGuideRow(ch.section, ch.dial, ch.name, "");
+    const auto cur = tuned && tuned->ok ? *tuned : nowPlayingOrFirst(ch, man, now);
+    if (!cur.ok)
+        return row;
+    row.nowTitle = cur.title;
+    if (!cur.firstItemFallback && cur.durationMs > 0) {
+        row.remainingMin = int((std::max<int64_t>(0, cur.remainingMs) + 59999) / 60000);
+        row.progressPct = int(std::clamp<int64_t>(cur.offsetMs * 100 / cur.durationMs, 0, 100));
+    }
+    const auto next = skipToNextItem(ch, man, cur, now);
+    if (next.ok && next.itemIndex != cur.itemIndex)
+        row.nextTitle = next.title;
+    return row;
+}
 } // namespace misterplex::spelunkr

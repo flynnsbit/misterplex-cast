@@ -152,6 +152,7 @@ int main() {
     assert(joined.track->cells[0].endMs == gap.rowStartMs);
     assert(timelineRow(ch, today, before, nextStart, refresh, false, &extra, false, true)
                .track->programInfo == "Tomorrow");
+    assert(bannerRow(ch, today, before, &extra).nextTitle == joined.nextTitle);
     assert(joined.nextTitle == "Repeat");
     assert(moveGuideTime(today, before, 0, true, &extra) == nextStart);
     assert(moveGuideTime(today, before, nextStart, false, &extra) == 0);

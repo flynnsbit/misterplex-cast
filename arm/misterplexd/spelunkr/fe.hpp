@@ -144,17 +144,6 @@ private:
     std::atomic<int> idx_{-1};  // GH#411: unset, not channel 0. Up from 0 is CH 8.
 };
 
-struct GuideRow {
-    int dial = 0;
-    std::string id;
-    std::string name;
-    std::string nowTitle;
-    std::string nextTitle;
-    std::string section;
-    int remainingMin = -1;
-    int progressPct = -1;
-};
-
 class Session {
 public:
     Lineup lineup;
@@ -343,36 +332,6 @@ public:
             syncGuideViewToCursor(pageRows);
         else
             guideViewStart = 0;
-    }
-    std::vector<GuideRow> guideRows(int64_t nowMs) const {
-        std::vector<GuideRow> rows;
-        rows.reserve(lineup.channels.size());
-        for (size_t i = 0; i < lineup.channels.size(); ++i) {
-            GuideRow r;
-            r.dial = lineup.channels[i].dial;
-            r.id = lineup.channels[i].id;
-            r.name = lineup.channels[i].name;
-            r.section = lineup.channels[i].section;
-            if (hasManifest(static_cast<int>(i))) {
-                const NowPlaying np = nowPlayingOrFirst(lineup.channels[i], mans[i], nowMs);
-                if (np.ok) {
-                    r.nowTitle = np.title;
-                    if (!np.firstItemFallback && np.durationMs > 0) {
-                        const int64_t remMs = std::max<int64_t>(0, np.remainingMs);
-                        r.remainingMin = static_cast<int>((remMs + 59999) / 60000);
-                        r.progressPct =
-                            static_cast<int>(std::clamp<int64_t>((np.offsetMs * 100) / np.durationMs, 0, 100));
-                    }
-                    if (mans[i].items.size() > 1) {
-                        const NowPlaying nxt = skipToNextItem(lineup.channels[i], mans[i], np, nowMs);
-                        if (nxt.ok && nxt.itemIndex != np.itemIndex && !nxt.title.empty())
-                            r.nextTitle = nxt.title;
-                    }
-                }
-            }
-            rows.push_back(std::move(r));
-        }
-        return rows;
     }
 };
 
