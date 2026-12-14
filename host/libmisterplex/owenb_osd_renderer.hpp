@@ -490,7 +490,8 @@ public:
                 m.spelunkrTitle = detail;
                 m.spelunkrTuning = true;
             }
-            m.spelunkrGuideOpen = false;
+            // Landing is the background. Only the Live TV session closes the
+            // guide, which may already be open when the core is verified.
             m.pending = false;
             m.pendingGen = 0;
             m.pendingLabel.clear();

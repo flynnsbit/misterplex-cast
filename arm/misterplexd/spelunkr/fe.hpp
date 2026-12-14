@@ -745,7 +745,8 @@ inline void abandonDeferredResume(bool& awaiting, ClearChrome&& clearChrome) {
 // ALWAYS lands on the guide (empty PlayRequest), even when SPELUNKR_LAST_CHANNEL is set.
 inline PlayRequest resumeCurrentOrLast(Session& session, const std::string& lastId,
                                        bool preferCurrentDial = true) {
-    session.guideOpen = false;
+    if (session.guideOpen)
+        return {};
     int idx = -1;
     if (preferCurrentDial) {
         idx = session.tv.index();
@@ -790,7 +791,7 @@ struct ResumeChrome {
 
 inline ResumeChrome resumeChromeToArm(const Session& s, const std::string& lastId, bool coreOpen,
                                       bool hadCoreOpenOnce, bool armed, bool uiPending) {
-    if (coreOpen || (armed && uiPending))
+    if (s.guideOpen || coreOpen || (armed && uiPending))
         return {};
     const int idx = resumeIndexPreview(s, lastId, hadCoreOpenOnce);
     if (idx < 0)

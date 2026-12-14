@@ -7610,7 +7610,7 @@ int main(int argc, char** argv) {
             }
             // browse-lane #654 residual P3: arm defer keep-chrome BEFORE coreGateTick so
             // the first owenbOpened on a Service switch cannot paint landing.
-            if (!tvCoreOpen && !tvHadCoreOpenOnce && !tvAwaitingBackWhenResume &&
+            if (!tvCoreOpen && !tvSess->guideOpen && !tvHadCoreOpenOnce && !tvAwaitingBackWhenResume &&
                 misterplex::spelunkr::firstOpenLastChannelAction(
                     tvSess->lineup, lastPlayedChannel, !tvBackWhenSettled) ==
                     misterplex::spelunkr::DeferredResume::Defer) {
@@ -7628,15 +7628,16 @@ int main(int argc, char** argv) {
         player.serviceTick();
         if (spelunkrOn && tvSess) {
             const bool open = misterplex::CoreGate::process().owenbOpen();
+            // Discard the outgoing core's guide on departure. The input thread
+            // can already have opened a fresh guide before we observe arrival.
+            if (!open && tvCoreOpen) {
+              std::lock_guard<std::recursive_mutex> lock(tvMu);
+              if (misterplex::spelunkr::applyGuideClose(tvSess->guideOpen))
+                  publishGuide();
+            }
             if (open && !tvCoreOpen) {
               std::lock_guard<std::recursive_mutex> lock(tvMu);
               tvResumeArmed = false;
-              // After an OSD/core hop the guide can still be open, so pad Up only
-              // moves the cursor and soak zaps log gen=None. Close it on the rising edge.
-              if (tvSess && misterplex::spelunkr::applyGuideClose(tvSess->guideOpen)) {
-                  // Defer the overlay publish to the existing open-edge path below.
-                  std::fprintf(stderr, "misterplexd: spelunkr: closed leftover guide on core reopen\n");
-              }
               // Cold boot (!preferCurrent) always lands on the guide even when
               // SPELUNKR_LAST_CHANNEL is set. In-session core reopens (preferCurrent=true)
               // keep resuming the current/last channel. SPELUNKR_LAST_CHANNEL is still saved.
@@ -7657,6 +7658,10 @@ int main(int argc, char** argv) {
                   publishBannerMeta(resume.idx);
                   playQ.post(resume);
                   tvHadCoreOpenOnce = true;  // browse-lane N-3: only after a real tune posts
+              } else if (tvSess->guideOpen) {
+                  tvAwaitingBackWhenResume = false;
+                  player.setSpelunkrDeferResume(false);
+                  std::fprintf(stderr, "misterplexd: spelunkr: keeping viewer guide on core open\n");
               } else if (!preferCurrent &&
                          misterplex::spelunkr::firstOpenLastChannelAction(
                              tvSess->lineup, lastPlayedChannel, !tvBackWhenSettled) ==

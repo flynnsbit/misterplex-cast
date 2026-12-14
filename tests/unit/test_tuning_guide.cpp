@@ -1,6 +1,7 @@
 #include "libmisterplex/owenb_menu.hpp"
 #include "libmisterplex/owenb_osd_renderer.hpp"
 #include "spelunkr/input_route.hpp"
+#include "spelunkr/fe.hpp"
 #include <cassert>
 
 using namespace misterplex;
@@ -44,6 +45,30 @@ int main() {
         assert(obRoute(ObNav::Back, s).cmd == PlaybackCommand::GuideClose);
     }
 
+    // Input may arrive before the main loop sees the first core-open edge.
+    spelunkr::Session session;
+    spelunkr::Lineup channels;
+    for (int i = 0; i < 12; ++i) {
+        spelunkr::Channel ch;
+        ch.id = "channel-" + std::to_string(i);
+        ch.dial = 100 + i;
+        channels.channels.push_back(ch);
+    }
+    assert(session.setLineup(std::move(channels)));
+    const auto original = session.selectIndex(2);
+    session.toggleGuide(4);
+    session.guideCursor = 8;
+    session.guideViewStart = 6;
+    for (bool reopening : {false, true}) {
+        assert(!spelunkr::resumeChromeToArm(session, "channel-2", false, reopening, false, false).arm);
+        assert(!spelunkr::resumeCurrentOrLast(session, "channel-2", reopening).generation);
+        assert(session.guideOpen && session.guideCursor == 8 && session.guideViewStart == 6);
+        assert(session.tv.current(original.generation));
+    }
+    assert(spelunkr::applyGuideClose(session.guideOpen));
+    assert(!spelunkr::resumeCurrentOrLast(session, "channel-2", false).generation);
+    assert(spelunkr::resumeCurrentOrLast(session, "channel-2", true).idx == 2);
+
     UiBus ui;
     ui.setSpelunkrMode(true);
     ui.armPlayPending(7, {}, "CH 300", "Waku Waku");
@@ -61,6 +86,10 @@ int main() {
         r.h = 240;
         assert(!planFrame(state, layoutFor(r)).spelunkrGuide.empty());
     };
+    check();
+    ui.showSpelunkrLanding();
+    check();
+    ui.showSpelunkrLanding();
     check();
     ui.update([](UiModel& m) { m.resetForPlayback(true); });
     ui.armPlayPending(7, {}, "CH 300", "Waku Waku");
