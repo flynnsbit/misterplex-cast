@@ -1,0 +1,44 @@
+#include "spelunkr/playback_window.hpp"
+#include <cassert>
+#include <vector>
+
+using misterplex::spelunkr::PlaybackWindow;
+int main() {
+    PlaybackWindow w;
+    const int64_t base = 610000000;
+    const int64_t cap = PlaybackWindow::capacity;
+    std::vector<uint8_t> file(cap * 4), out(32768);
+    for (size_t i = 0; i < file.size(); ++i)
+        file[i] = uint8_t(i % 251);
+    int64_t cursor = 0;
+    auto fetch = [&](uint8_t* buf, int n) {
+        std::memcpy(buf, file.data() + cursor, n);
+        cursor += n;
+        return n;
+    };
+    auto check = [&](int64_t pos, bool hit) {
+        const int r = w.read(base + pos, out.data(), out.size(), fetch);
+        assert((r > 0) == hit);
+        if (hit)
+            assert(!std::memcmp(out.data(), file.data() + pos, r));
+        else {
+            cursor = pos;
+            fetch(out.data(), out.size());
+            w.append(base + pos, out.data(), out.size());
+        }
+    };
+    check(0, false);
+    check(240000, false);
+    check(800, true);
+    check(150000, true);
+    for (int64_t i = 280000; i < 2 * cap; i += 40000) {
+        check(i, false);
+        check(i - 245000, true);
+    }
+    assert(w.read(base, out.data(), 16, fetch) == 0);
+    assert(w.read(base + cursor + 1, out.data(), 16, [](uint8_t*, int) { return -42; }) == -42);
+    check(3 * cap, false);
+    assert(w.read(base + 2 * cap, out.data(), 16, fetch) == 0);
+    w.clear();
+    assert(w.read(base + 3 * cap, out.data(), 16, fetch) == 0);
+}

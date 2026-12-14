@@ -555,7 +555,7 @@ public:
     void clearMarkers();
     void setMarkerAction(MarkerActionFn fn);
     bool markerSuppressEof() const;
-    int64_t mediaMs() const;
+    int64_t mediaMs(bool* measured = nullptr) const;
     void seekMarker(int64_t ms);
     // CHAPTERS on: the PMS chapter list for the play that just resolved.
     // Off: clearChapters drops a list from earlier in this process. The menu
@@ -820,7 +820,8 @@ public:
         int64_t headerCacheSize = -1, const std::string& headerCacheEtag = {},
         uint64_t logGen = 0, int logAttempt = 0, int64_t timeoutMs = -1,
         std::shared_ptr<std::atomic<int64_t>> zapRestartExtraMs = {},
-        std::function<bool()> extendOnProgress = {});
+        std::function<bool()> extendOnProgress = {},
+        std::function<int64_t()> scheduledSeekMs = {});
     bool sourceInterlaced() const { return sourceInterlaced_; }
     uint32_t coreId480i() const { return coreId480i_; }
     uint32_t coreId240p() const { return coreId240p_; }

@@ -623,13 +623,18 @@ public:
             else if (!armTextSubtitle(textAt, subErr))
                 std::fprintf(stderr, "misterplexd: soft subtitle not opened: %s\n", subErr.c_str());
         }
-        if (req.containerSeek && req.startMs > 0) {
+        const int64_t targetMs = req.scheduledSeekMs ? req.scheduledSeekMs() : req.startMs;
+        if (req.scheduledSeekMs && targetMs < 0) {
+            err = "scheduled row ended during open";
+            return false;
+        }
+        if ((req.containerSeek || req.scheduledSeekMs) && targetMs > 0) {
             // Absolute container time, not media time. seekInputToMs uses AV_TIME_BASE
             // and AVSEEK_FLAG_BACKWARD, so a start_time near 0 lands on the keyframe
             // the session rig models.
             const int64_t bytesBeforeSeek = (usedHeaderIo && fmt_ && fmt_->pb) ? fmt_->pb->bytes_read : 0;
             const auto seekT0 = std::chrono::steady_clock::now();
-            if ((r = gcast::seekInputToMs(fmt_, req.startMs)) < 0) {
+            if ((r = gcast::seekInputToMs(fmt_, targetMs)) < 0) {
                 err = "seek: " + avErr(r);
                 return false;
             }
@@ -642,10 +647,10 @@ public:
                 std::fprintf(stderr,
                              "misterplexd: spelunkr header-cache seek start_ms=%lld "
                              "bytes_read=%lld seek_bytes=%lld elapsed_ms=%.1f\n",
-                             (long long)req.startMs, (long long)bytesAfterSeek,
+                             (long long)targetMs, (long long)bytesAfterSeek,
                              (long long)(bytesAfterSeek - bytesBeforeSeek), ms);
             }
-            if (fmtA_ && (r = gcast::seekInputToMs(fmtA_, req.startMs)) < 0) {
+            if (fmtA_ && (r = gcast::seekInputToMs(fmtA_, targetMs)) < 0) {
                 err = "audio seek: " + avErr(r);
                 return false;
             }

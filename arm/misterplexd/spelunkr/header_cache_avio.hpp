@@ -15,6 +15,7 @@
 // re-fetching the whole header cold -- see header_cache.hpp storePartial()/loadPartial().
 
 #include "spelunkr/header_cache.hpp"
+#include "spelunkr/playback_window.hpp"
 
 #include "av_open_opts.hpp"
 #include "ca_bundle.hpp"
@@ -80,6 +81,7 @@ public:
         newRanges_.clear();
         store_ = nullptr;
         pos_ = 0;
+        playback_.clear();
         recording_ = true;
         recordCapHit_ = false;
         abortOnCapHit_ = false;
@@ -237,6 +239,7 @@ private:
 
     AVIOContext* pb_ = nullptr;
     AVIOContext* live_ = nullptr;
+    PlaybackWindow playback_;
     int64_t pos_ = 0;
     int64_t liveAt_ = -1;  // byte offset of live_, or -1 when closed
     int64_t knownSize_ = -1;
@@ -525,11 +528,37 @@ private:
                     lastHeaderFetchProgressBytes().fetch_add(served, std::memory_order_relaxed);
                 return served;
             }
+            if (pos_ < 0 || pos_ > INT64_MAX - n)
+                return AVERROR(EINVAL);
+            if (!recording_ && live_ && pos_ != liveAt_) {
+                const int hit = playback_.read(pos_, buf, n, [&](uint8_t* dst, int count) {
+                    if (cancel_ && cancel_())
+                        return AVERROR_EXIT;
+                    const int got = avio_read(live_, dst, count);
+                    if (got > 0) {
+                        liveAt_ += got;
+                        stats_.liveBytesRead += got;
+                    }
+                    return got;
+                });
+                if (hit != 0) {
+                    if (hit > 0)
+                        pos_ += hit;
+                    else
+                        playback_.clear();
+                    return hit;
+                }
+            }
+            if (pos_ != liveAt_)
+                playback_.clear();
             if (!seekLive(pos_))
                 return AVERROR(EIO);
             const int r = avio_read(live_, buf, n);
             if (r > 0) {
-                recordRead(pos_, buf, r);
+                if (recording_)
+                    recordRead(pos_, buf, r);
+                else
+                    playback_.append(pos_, buf, r);
                 pos_ += r;
                 liveAt_ = pos_;
                 stats_.liveBytesRead += r;

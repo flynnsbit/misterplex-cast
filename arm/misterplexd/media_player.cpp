@@ -2464,7 +2464,9 @@ bool MediaPlayer::markerSuppressEof() const {
     return marker_.suppressNaturalEof();
 }
 
-int64_t MediaPlayer::mediaMs() const {
+int64_t MediaPlayer::mediaMs(bool* measured) const {
+    if (measured)
+        *measured = false;
 #if defined(MPX_HAVE_OWENB_RING)
     std::shared_ptr<owenb::OwenbPlayer> ob;
     {
@@ -2475,6 +2477,8 @@ int64_t MediaPlayer::mediaMs() const {
         int64_t ms = 0;
         uint32_t stamp = 0;
         ob->readMedia(ms, stamp);
+        if (measured)
+            *measured = (stamp & 0xffu) == 2; // core STC, not a seek target or landing
         return ms;
     }
 #else
@@ -6267,7 +6271,7 @@ std::shared_ptr<owenb::PrefetchedInput> MediaPlayer::prefetchSpelunkr(
     int64_t headerCacheSize, const std::string& headerCacheEtag,
     uint64_t logGen, int logAttempt, int64_t timeoutMs,
     std::shared_ptr<std::atomic<int64_t>> zapRestartExtraMs,
-    std::function<bool()> extendOnProgress) {
+    std::function<bool()> extendOnProgress, std::function<int64_t()> scheduledSeekMs) {
     timedOut = false;
 #if defined(MPX_HAVE_OWENB_RING) && defined(MPX_HAVE_LIBAV)
     if (!spelunkrTv_.load() || sessionBackend() != VideoBackend::OwenbRing) {
@@ -6284,6 +6288,7 @@ std::shared_ptr<owenb::PrefetchedInput> MediaPlayer::prefetchSpelunkr(
     req.url = url;
     req.headers = headers;
     req.startMs = misterplex::spelunkr::pluto_live::plutoSpelunkrOpenStartMs(url, offsetMs);
+    req.scheduledSeekMs = std::move(scheduledSeekMs);
     req.containerSeek = misterplex::spelunkr::pluto_live::plutoSpelunkrOpenContainerSeek(url, req.startMs);
     // P2 header (moov) cache: opt-in only (Plex plays never set this), keyed on (url, size, etag).
     req.headerCacheSize = headerCacheSize;
@@ -6318,6 +6323,7 @@ std::shared_ptr<owenb::PrefetchedInput> MediaPlayer::prefetchSpelunkr(
     (void)timeoutMs;
     (void)zapRestartExtraMs;
     (void)extendOnProgress;
+    (void)scheduledSeekMs;
     err = "Spelunkr prefetch is not built";
     return {};
 #endif

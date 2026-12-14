@@ -177,6 +177,9 @@ struct OpenRequest {
     // override. AvSource also detects two-program MPEG-TS and LiveRelay's
     // splitLiveRemuxActive. VOD and muxed Pluto must stay false (FIFO).
     bool splitLiveRendition = false;
+    // Optional synchronous refresh after probing, just before a scheduled
+    // file's single seek. A negative target means the row has expired.
+    std::function<int64_t()> scheduledSeekMs;
 };
 
 using SourceFactory = std::function<std::unique_ptr<IMediaSource>(const OpenRequest&, std::string& err)>;
