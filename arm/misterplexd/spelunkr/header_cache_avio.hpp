@@ -52,7 +52,8 @@ public:
         int64_t moovSize = -1;
         int64_t liveOpenMs = -1;
         int64_t liveSeekMs = 0;
-        int64_t cacheReadMs = 0;
+        // Sum before rounding. Individual cached reads usually take less than 1 ms.
+        std::chrono::nanoseconds cacheReadTime{0}, callbackTime{0};
         int liveOpens = 0;
         int liveSeeks = 0;
         int liveReconnects = 0;
@@ -87,7 +88,7 @@ public:
         abortOnCapHit_ = false;
         touchGlobalCapHit_ = true;
         neighborStore_ = false;
-        stats_.recordCapHit = false;
+        stats_ = {};
         partialRefs_.clear();
         partialBytesOnDisk_ = 0;
     }
@@ -508,13 +509,13 @@ private:
             if (cancel_ && cancel_())
                 return AVERROR_EXIT;
             int served = 0;
+            using Clock = std::chrono::steady_clock;
+            const auto start = recording_ ? Clock::now() : Clock::time_point{};
             if (serveFromCache(pos_, buf, n, served) && served > 0) {
-                const auto t0 = std::chrono::steady_clock::now();
+                if (recording_)
+                    stats_.cacheReadTime += Clock::now() - start;
                 pos_ += served;
                 stats_.cachedBytesServed += served;
-                stats_.cacheReadMs += std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          std::chrono::steady_clock::now() - t0)
-                                          .count();
                 // browse-lane #663 follow-up: a warm-resumed partial being served back counts as
                 // progress too -- cancelled()'s in-place zap-window restart treats it the
                 // same as a live read (see lastHeaderFetchProgressBytes()). Only record while
@@ -608,11 +609,25 @@ private:
         return pos_;
     }
 
+    // Includes cache hits, network waits, cancellation polls and recording.
+    // Stop timing once the header is finalized, before steady-state playback.
+    template<class F>
+    auto timedCallback(F fn) {
+        if (!recording_)
+            return fn();
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = fn();
+        stats_.callbackTime += std::chrono::steady_clock::now() - start;
+        return result;
+    }
+
     static int readPacket(void* opaque, uint8_t* buf, int n) {
-        return static_cast<HeaderCacheAvio*>(opaque)->doRead(buf, n);
+        auto* self = static_cast<HeaderCacheAvio*>(opaque);
+        return self->timedCallback([&] { return self->doRead(buf, n); });
     }
     static int64_t seekPacket(void* opaque, int64_t offset, int whence) {
-        return static_cast<HeaderCacheAvio*>(opaque)->doSeek(offset, whence);
+        auto* self = static_cast<HeaderCacheAvio*>(opaque);
+        return self->timedCallback([&] { return self->doSeek(offset, whence); });
     }
 
     // Logging-only: scan the recorded header bytes for a top-level 'moov' box signature.
