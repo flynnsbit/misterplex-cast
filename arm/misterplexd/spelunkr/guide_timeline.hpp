@@ -230,7 +230,7 @@ inline owenb_osd::FormattedGuideRow bannerRow(const Channel& ch, const Manifest&
                                               const GuideDay* extra = nullptr, const NowPlaying* tuned = nullptr) {
     if (!man.dayPath.empty()) {
         int64_t refresh = now + 15000;
-        return timelineRow(ch, man, now, 0, refresh, false, extra);
+        return timelineRow(ch, man, now, 0, refresh, false, extra, false, true);
     }
     // Legacy streams and Back When may lack timetable rows.
     auto row = owenb_osd::formatSpelunkrGuideRow(ch.section, ch.dial, ch.name, "");

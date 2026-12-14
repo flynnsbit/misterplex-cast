@@ -726,7 +726,7 @@ inline ObRoute obRoute(ObNav n, const ObMenuState& s) {
       if (n == ObNav::Aux)
         return cmd(PlaybackCommand::Info);
       if (n == ObNav::Back)
-        return s.spelunkrGuideOpen ? cmd(PlaybackCommand::GuideClose) : ObRoute{};
+        return cmd(PlaybackCommand::GuideClose);  // Back dismisses playback info too.
       if (s.spelunkrGuideOpen) {
         if (n == ObNav::Left || n == ObNav::Right)
           return cmd(n == ObNav::Left ? PlaybackCommand::GuideEarlier : PlaybackCommand::GuideLater);

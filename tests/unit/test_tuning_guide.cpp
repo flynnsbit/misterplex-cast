@@ -22,6 +22,7 @@ int main() {
     for (bool playing : {false, true}) {
         s.playing = playing;
         s.spelunkrGuideOpen = false;
+        assert(obRoute(ObNav::Back, s).cmd == PlaybackCommand::GuideClose);
         assert(obRoute(menu, s).cmd == PlaybackCommand::Info);
         assert(obRoute(display, s).cmd == PlaybackCommand::Info);
         assert(obRoute(enter, s).cmd == PlaybackCommand::GuideToggle);

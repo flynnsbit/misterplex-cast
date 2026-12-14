@@ -115,6 +115,7 @@ struct UiModel {
     std::string spelunkrDial, spelunkrName, spelunkrTitle;
     GuideSource spelunkrSource = GuideSource::None;
     std::string spelunkrNextTitle;
+    std::string spelunkrSynopsis;  // Nonempty while the viewer has pinned program info.
     int spelunkrRemainingMin = -1;
     int spelunkrProgressPct = -1;
     std::string spelunkrBannerClock;
@@ -135,6 +136,7 @@ struct UiModel {
         spelunkrTitle.clear();
         spelunkrSource = GuideSource::None;
         spelunkrNextTitle.clear();
+        spelunkrSynopsis.clear();
         spelunkrRemainingMin = -1;
         spelunkrProgressPct = -1;
         spelunkrBannerClock.clear();
@@ -212,12 +214,14 @@ struct UiModel {
             // GH#410: a hide deadline always wins. Stuck spelunkrTuning used to keep
             // the bar opaque after first picture if the stamp ran but tuning stuck.
             const bool timed = bannerGoneMs > 0;
-            const bool show = !scheduledBreak && !spelunkrDial.empty() && (timed ? now < bannerGoneMs : spelunkrTuning);
+            const bool show = !scheduledBreak && !spelunkrDial.empty() &&
+                              (timed ? now < bannerGoneMs : spelunkrTuning || !spelunkrSynopsis.empty());
             if (show) {
                 u.spelunkrBanner.on = true;
                 u.spelunkrBanner.dial = spelunkrDial;
                 u.spelunkrBanner.name = spelunkrName;
                 u.spelunkrBanner.title = spelunkrTitle;
+                u.spelunkrBanner.description = spelunkrSynopsis;
                 u.spelunkrBanner.source = spelunkrSource;
                 u.spelunkrBanner.nextTitle = spelunkrNextTitle;
                 u.spelunkrBanner.remainingMin = spelunkrRemainingMin;
@@ -627,6 +631,7 @@ public:
             m.errorDetail.clear();
             m.spelunkrTuning = true;
             m.scheduledBreak = false;
+            m.spelunkrSynopsis.clear();
             m.spelunkrTitle = detail;
             m.bannerShowUntilMs = 0;
             m.bannerGoneMs = 0;
@@ -665,6 +670,7 @@ public:
             m.spelunkrDial = dial;
             m.spelunkrName = name;
             m.spelunkrTitle = title;
+            m.spelunkrSynopsis.clear();
             m.scheduledBreak = false;  // Display and explicit notices always win.
             // P0 11-10 zap guide flash: a banner stamped while a zap is still pending (skip/supersede
             // notice, OSD-start replay) must keep the tune armed, or the expired banner drops resolve()
@@ -705,12 +711,33 @@ public:
             m.spelunkrBannerClock = clockText;
         });
     }
+    // A visible automatic tune banner counts as the first Display step.
+    // Never consume or clear a pending tune's first-picture state.
+    bool advanceSpelunkrDisplay(int64_t now, const std::string& dial, const std::string& description) {
+        bool handled = false;
+        update([&](UiModel& m) {
+            if (m.pending || m.spelunkrTuning || m.scheduledBreak || m.spelunkrDial.empty() ||
+                (!dial.empty() && dial != m.spelunkrDial) ||
+                (m.spelunkrSynopsis.empty() && now >= m.bannerGoneMs))
+                return;
+            handled = true;
+            if (description.empty() || !m.spelunkrSynopsis.empty()) {
+                m.clearSpelunkrBannerFields();
+                return;
+            }
+            m.spelunkrSynopsis = description;
+            m.bannerShowUntilMs = m.bannerGoneMs = 0;
+        });
+        return handled;
+    }
     void clearSpelunkrBanner() {
         update([](UiModel& m) { m.clearSpelunkrBannerFields(); });
     }
     void setSpelunkrGuide(bool open, int cursor, int viewStart, std::vector<LibraryRow> rows,
                           std::string clockText = {}) {
         update([open, cursor, viewStart, rows = std::move(rows), clockText = std::move(clockText)](UiModel& m) mutable {
+            if (open && !m.spelunkrSynopsis.empty())
+                m.clearSpelunkrBannerFields();
             m.spelunkrGuideOpen = open;
             m.spelunkrGuideCursor = cursor;
             m.spelunkrGuideViewStart = viewStart;

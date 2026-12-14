@@ -5,6 +5,37 @@ using namespace misterplex::owenb_osd;
 int main() {
     UiBus ui;
     ui.setSpelunkrMode(true);
+    const std::string synopsis(240, 'W');
+    ui.armPlayPending(1, {}, "CH 52", "OVATV");
+    assert(!ui.advanceSpelunkrDisplay(100, "CH 52", synopsis) && ui.pending());
+    ui.clearPlayPending(1, 200);
+    const auto automatic = ui.snapshot().resolve(300);
+    assert(automatic.spelunkrBanner.on && automatic.spelunkrBanner.description.empty());
+    assert(ui.advanceSpelunkrDisplay(300, "CH 52", synopsis));
+    const auto expanded = ui.snapshot().resolve(60000);
+    assert(expanded.spelunkrBanner.on && expanded.spelunkrBanner.alpha == 255);
+    assert(expanded.spelunkrBanner.description == synopsis);
+    assert(ui.advanceSpelunkrDisplay(61000, "CH 52", synopsis));
+    assert(!ui.snapshot().resolve(61000).spelunkrBanner.on);
+    assert(!ui.advanceSpelunkrDisplay(62000, "CH 52", synopsis));
+    ui.showSpelunkrBanner(62000, "CH 52", "OVATV", "Show");
+    assert(!ui.advanceSpelunkrDisplay(90000, "CH 52", synopsis)); // expired
+    ui.showSpelunkrBanner(90000, "CH 52", "OVATV", "Show");
+    assert(ui.advanceSpelunkrDisplay(90100, "CH 52", synopsis));
+    assert(ui.advanceSpelunkrDisplay(90200, {}, {})); // Back
+    assert(!ui.snapshot().resolve(90200).spelunkrBanner.on);
+    ui.showSpelunkrBanner(91000, "CH 52", "OVATV", "Commercial");
+    assert(ui.advanceSpelunkrDisplay(91100, "CH 52", {}));
+    assert(!ui.snapshot().resolve(91100).spelunkrBanner.on);
+    ui.showSpelunkrBanner(92000, "CH 52", "OVATV", "Show");
+    assert(ui.advanceSpelunkrDisplay(92100, "CH 52", synopsis));
+    ui.armPlayPending(2, {}, "CH 51", "Rocket Punch");
+    assert(ui.snapshot().resolve(92200).spelunkrBanner.description.empty());
+    ui.clearPlayPending(2, 92300);
+    assert(ui.advanceSpelunkrDisplay(92400, "CH 51", synopsis));
+    ui.setSpelunkrGuide(true, 0, 0, {});
+    ui.setSpelunkrGuide(false, 0, 0, {});
+    assert(!ui.snapshot().resolve(92500).spelunkrBanner.on);
     // Automatic card -> video ad remains silent through first picture.
     ui.armPlayPending(1, {}, "CH 52", "OVATV", true);
     assert(ui.pending() && !ui.snapshot().resolve(1000).spelunkrBanner.on);
@@ -46,6 +77,21 @@ int main() {
         r.w = height == 720 ? 1280 : 720;
         r.h = height;
         r.interlaced = height == 480;
+        const auto screen = layoutFor(r);
+        const auto panel = planFrame(expanded, screen);
+        assert(!panel.synopsis.empty() && panel.synopsis.y == panel.spelunkrBanner.bottom());
+        assert(panel.synopsis.bottom() <= screen.safe.bottom());
+        std::string joined;
+        for (const auto& line : panel.synopsisLines)
+            joined += line;
+        assert(joined == synopsis);
+        auto compact = expanded;
+        compact.spelunkrBanner.description.clear();
+        assert(contentKey(compact, screen) != contentKey(expanded, screen));
+        assert(planFrame(compact, screen).synopsis.empty());
+        Surface rendered;
+        paint(rendered, expanded, screen, panel);
+        assert(rendered.y0 + rendered.h >= panel.synopsis.bottom());
         const auto layout = layoutFor(r);
         assert(contentKey(first, layout) != contentKey(second, layout));
         Surface canvas;

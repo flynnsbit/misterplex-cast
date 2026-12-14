@@ -477,6 +477,7 @@ public:
     void showStationCard(const std::string& credit, const std::string& text, bool video);
     void showSpelunkrBanner(const std::string& dial, const std::string& name, const std::string& title,
                            bool tuning = false);
+    bool advanceSpelunkrDisplay(const std::string& dial, const std::string& description);
     void fillSpelunkrBannerTitle(const std::string& title, const std::string& name = {});
     void setSpelunkrBannerMeta(owenb_osd::GuideSource source, const std::string& nextTitle, int remainingMin,
                                int progressPct, const std::string& clockText);

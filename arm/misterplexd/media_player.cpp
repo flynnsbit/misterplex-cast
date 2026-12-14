@@ -6444,6 +6444,20 @@ void MediaPlayer::showSpelunkrBanner(const std::string& dial, const std::string&
 #endif
 }
 
+bool MediaPlayer::advanceSpelunkrDisplay(const std::string& dial, const std::string& description) {
+#if defined(MPX_HAVE_OWENB_RING)
+    bool handled = false;
+    withObUi([&](owenb_osd::UiBus& ui) {
+        handled = ui.advanceSpelunkrDisplay(obUiNowMs(), dial, description);
+    });
+    return handled;
+#else
+    (void)dial;
+    (void)description;
+    return false;
+#endif
+}
+
 void MediaPlayer::fillSpelunkrBannerTitle(const std::string& title, const std::string& name) {
 #if defined(MPX_HAVE_OWENB_RING)
     withObUi([&](owenb_osd::UiBus& ui) { ui.fillSpelunkrBannerTitle(title, name); });

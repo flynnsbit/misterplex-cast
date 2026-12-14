@@ -180,6 +180,7 @@ int main() {
     for (int offset : {0, 900, 3000, 8000}) {
         auto info = bannerRow(c, m, midnight + offset);
         assert(info.nextTitle == "B");
+        assert(info.track->programInfo == (offset == 0 ? "Story" : ""));
         assert(bannerRow(c, m, midnight + offset, nullptr, &first.now).nextTitle == "B");
     }
     assert(bannerRow(c, m, midnight).progressPct == 12);

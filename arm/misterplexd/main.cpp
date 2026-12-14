@@ -2524,9 +2524,14 @@ int main(int argc, char** argv) {
             player.setSpelunkrBannerMeta(info.source, info.nextTitle, info.remainingMin,
                                          info.progressPct, formatGuideClock());
         };
-        auto showChannelInfo = [&](int idx) {
+        auto showChannelInfo = [&](int idx, bool display = false) {
             const auto info = bannerFor(idx);
-            player.showSpelunkrBanner("CH " + info.dial, info.channelName,
+            const auto dial = "CH " + info.dial;
+            if (display && player.advanceSpelunkrDisplay(dial, info.track ? info.track->programInfo : "")) {
+                setBannerMeta(info);
+                return;
+            }
+            player.showSpelunkrBanner(dial, info.channelName,
                                        info.nowTitle.empty() ? info.channelName : info.nowTitle, false);
             setBannerMeta(info);
         };
@@ -3801,6 +3806,10 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (c == misterplex::PlaybackCommand::GuideClose) {
+                    if (!tvSess->guideOpen) {
+                        player.advanceSpelunkrDisplay({}, {});
+                        return;
+                    }
                     // Idempotent close under tvMu so a companion GuideToggle cannot
                     // turn an OSD "close" back into an open (browse-lane #646 P3-1).
                     if (guideSelection.dismissDetails() || misterplex::spelunkr::applyGuideClose(tvSess->guideOpen))
@@ -3815,7 +3824,7 @@ int main(int argc, char** argv) {
                     }
                     const int curIdx = tvSess->tv.index();
                     if (curIdx >= 0 && curIdx < static_cast<int>(tvSess->lineup.channels.size())) {
-                        showChannelInfo(curIdx);
+                        showChannelInfo(curIdx, true);
                     } else {
                         tvSess->toggleGuide(player.spelunkrGuidePageRows());
                         publishGuide();

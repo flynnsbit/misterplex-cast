@@ -198,6 +198,7 @@ struct UiState {
     OverscanView overscan;
     // Spelunkr TV (daemon/OSD on the owenb core). Banner fades; guide is a channel list.
     struct SpelunkrBanner {
+        std::string description;
         bool on = false;
         uint8_t alpha = 255;
         std::string dial;
@@ -378,6 +379,7 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
         h = fnvMix(h, s.spelunkrBanner.dial);
         h = fnvMix(h, s.spelunkrBanner.name);
         h = fnvMix(h, s.spelunkrBanner.title);
+        h = fnvMix(h, s.spelunkrBanner.description);
         h = fnvMix(h, s.spelunkrBanner.nextTitle);
         h = fnvMix(h, s.spelunkrBanner.clockText);
         const int32_t meta[4] = {static_cast<int32_t>(s.spelunkrBanner.source), s.spelunkrBanner.remainingMin,
@@ -715,6 +717,10 @@ inline Rect spelunkrBannerRect(const Layout& L, int pad, int fontH) {
 struct Frame {
     Rect bar, chip, menu, screen, card, lib, caption, reserve, markerBtn, markerCard, scrubThumb, spelunkrBanner,
         spelunkrGuide;
+    Rect synopsis;
+    Font synopsisFont;
+    int synopsisPad = 0, synopsisPitch = 0;
+    std::vector<std::string> synopsisLines;
     Font markerFont;
     Rect toast[2];
     int toasts = 0;
@@ -745,7 +751,7 @@ struct Frame {
             last = std::max(last, r.bottom() - 1);
         };
         add(bar); add(chip); add(menu); add(screen); add(card); add(lib); add(caption); add(reserve);
-        add(markerBtn); add(markerCard); add(scrubThumb); add(spelunkrBanner); add(spelunkrGuide);
+        add(markerBtn); add(markerCard); add(scrubThumb); add(spelunkrBanner); add(synopsis); add(spelunkrGuide);
         for (int i = 0; i < toasts; ++i)
             add(toast[i]);
         if (last < 0) {
@@ -1083,6 +1089,8 @@ inline Rect scrubThumbBox(const Layout& L, const Rect& bar, int64_t seekMs, int6
     return {x, y, tw, th};
 }
 
+inline void planBannerSynopsis(Frame& f, const Layout& L, const std::string& text);
+
 inline Frame planFrame(const UiState& s, const Layout& L) {
     Frame f;
     f.font = Font::forLayout(L);
@@ -1298,6 +1306,8 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.markerCard = {};
         f.spelunkrBanner = {};
     }
+    if (!f.spelunkrBanner.empty() && !s.spelunkrBanner.description.empty())
+        planBannerSynopsis(f, L, s.spelunkrBanner.description);
     if (s.bar == Bar::Seeking && !f.bar.empty()) {
         const int anchor = f.caption.empty() ? f.bar.y : std::min(f.bar.y, f.caption.y);
 #ifdef MUT_SCRUB_THUMBS_BOX_WITHOUT_FRAME
@@ -3023,6 +3033,20 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
     }
 }
 
+// Extend the normal banner by just the lines needed for this listing.
+inline void planBannerSynopsis(Frame& f, const Layout& L, const std::string& text) {
+    const auto& box = f.spelunkrBanner;
+    const auto g = planSpelunkrGuide(L);
+    f.synopsisFont = g.chFont;
+    f.synopsisPad = evenUp(2 * g.innerPad, L.evenLines);
+    f.synopsisPitch = evenUp(f.synopsisFont.height() + (g.is240p ? 2 : 4), L.evenLines);
+    const int room = L.safe.bottom() - box.bottom() - 2 * f.synopsisPad;
+    f.synopsisLines = wrapGuideLines(f.synopsisFont, upper(text), box.w - 2 * f.synopsisPad,
+                                     room / f.synopsisPitch);
+    if (!f.synopsisLines.empty())
+        f.synopsis = {box.x, box.bottom(), box.w, 2 * f.synopsisPad + int(f.synopsisLines.size()) * f.synopsisPitch};
+}
+
 inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, const Frame& f) {
     const Rect box = f.spelunkrBanner;
     if (box.empty() || !s.spelunkrBanner.on || s.spelunkrBanner.alpha == 0)
@@ -3299,6 +3323,18 @@ inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, c
             // Subtle bottom Prevue gold rail when live stream has unknown duration or while tuning.
             const int railH = is240p ? 1 : 2;
             S.fill({textX, barY + barH - railH, textW, railH}, kGoldDeep, L.evenLines);
+        }
+    }
+
+    if (!f.synopsis.empty()) {
+        const auto& panel = f.synopsis;
+        S.erase(panel);
+        S.fill(panel, kBorder, L.evenLines);
+        S.fill({panel.x + border, panel.y, panel.w - 2 * border, panel.h - border}, kOuterBg, L.evenLines);
+        int y = panel.y + f.synopsisPad;
+        for (const auto& line : f.synopsisLines) {
+            f.synopsisFont.draw(S, panel.x + f.synopsisPad, y, line, kWhite, panel.w - 2 * f.synopsisPad);
+            y += f.synopsisPitch;
         }
     }
 
