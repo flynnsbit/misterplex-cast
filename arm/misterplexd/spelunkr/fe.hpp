@@ -41,6 +41,7 @@ struct PlayRequest {
     unsigned firstPictureAttempt = 0;  // nonzero: watchdog recovery, not natural EOF
     unsigned failedSkips = 0;  // P2 11-10 nonzero: skip endedItemIndex after a mid-play failure / advance timeout
     int requestedItemIndex = -1;  // warm-header retry: land this exact item in a fresh generation
+    bool viewerTune = false;  // explicit zap or guide selection, never inherited by the next row
 };
 
 // Identity of a playing / failing item, so a remapped successor can find it

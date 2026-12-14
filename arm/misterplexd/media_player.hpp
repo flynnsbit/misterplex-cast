@@ -390,7 +390,9 @@ public:
     bool pushAirplayMirrorPcm(const uint8_t* pcm, size_t len);
     // Direct RAOP audio-only session on OwenbRing (low-latency PCM + raster-matched black IDR + Now Playing OSD).
     // Bypasses /raop.wav, airplay_xcode.py, ffprobe, and ffmpeg completely.
-    bool beginAirplayAudioSession();
+    bool beginAirplayAudioSession() { return beginDirectAudioSession(false); }
+    bool beginDirectAudioSession(bool stationMusic);
+    bool pushStationVideo(const uint8_t* annexb, size_t len);
     bool pushAirplayAudioPcm(const uint8_t* pcm, size_t len);
     void flushAirplayAudioPcm();
     void endAirplayAudioSession();
@@ -472,12 +474,14 @@ public:
     void handlePlaybackInput(PlaybackCommand command) { dispatchPlaybackInput(command); }
     // OSD on the loaded owenb overlay (withObUi is private). Uses the overlay
     // steady clock; a unix-epoch now would leave the banner up forever.
+    void showStationCard(const std::string& credit, const std::string& text, bool video);
     void showSpelunkrBanner(const std::string& dial, const std::string& name, const std::string& title,
                            bool tuning = false);
     void fillSpelunkrBannerTitle(const std::string& title, const std::string& name = {});
     void setSpelunkrBannerMeta(owenb_osd::GuideSource source, const std::string& nextTitle, int remainingMin,
                                int progressPct, const std::string& clockText);
-    void beginSpelunkrTune(uint64_t gen, const std::string &dial, const std::string &name);
+    void beginSpelunkrTune(uint64_t gen, const std::string &dial, const std::string &name,
+                           bool scheduledBreak = false);
     // Gen-matched: a newer tune's pending (different gen) is left alone.
     void clearSpelunkrPending(uint64_t gen);
     bool spelunkrUiPending();

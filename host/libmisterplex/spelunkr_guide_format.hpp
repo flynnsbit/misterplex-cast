@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <ctime>
+#include <memory>
+#include <vector>
 
 namespace misterplex::owenb_osd {
 
@@ -39,7 +42,32 @@ inline std::string formatSpelunkrGuideText(int dial, std::string_view name, std:
     return line;
 }
 
+struct GuideCell {
+    int64_t startMs, endMs;
+    std::string title;
+};
+
+struct GuideTrack {
+    int64_t originMs = 0, nowMs = 0, focusMs = 0, coverageEndMs = 0;
+    bool playing = false;
+    int64_t breakStartMs = 0, breakEndMs = 0;
+    std::vector<GuideCell> cells;
+    std::string timeRange;
+    std::string channelInfo;  // Nonempty only while the channel column has focus.
+};
+
+inline std::string guideTime(int64_t ms, bool suffix = true) {
+    const std::time_t seconds = ms / 1000;
+    std::tm local{};
+    if (!localtime_r(&seconds, &local))
+        return {};
+    const int hour = local.tm_hour % 12;
+    return std::to_string(hour ? hour : 12) + (local.tm_min < 10 ? ":0" : ":") +
+           std::to_string(local.tm_min) + (suffix ? (local.tm_hour < 12 ? " AM" : " PM") : "");
+}
+
 struct FormattedGuideRow {
+    std::shared_ptr<const GuideTrack> track;
     GuideSource source = GuideSource::None;
     std::string text;
     std::string dial;

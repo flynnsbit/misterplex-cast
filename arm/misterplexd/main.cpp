@@ -38,6 +38,11 @@
 #include "spelunkr/fe.hpp"
 #include "spelunkr/backwhen.hpp"
 #include "spelunkr/timetable.hpp"
+#include "spelunkr/guide_timeline.hpp"
+#include "spelunkr/music.hpp"
+#if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
+#include "spelunkr/station_video.hpp"
+#endif
 #include "spelunkr/header_cache.hpp"
 #include "spelunkr/header_cache_avio.hpp"
 #include "spelunkr/neighbor_prefetch.hpp"
@@ -2327,6 +2332,26 @@ int main(int argc, char** argv) {
     // Protected by tvMu. A zap or Stop invalidates the scheduled transition.
     uint64_t rowGeneration = 0;
     int64_t rowEndMs = 0;
+    uint64_t measureGeneration = 0;
+    int64_t measureOriginMs = 0;
+    misterplex::spelunkr::NowPlaying stationCard;
+    std::string lastSlide, lastCredit;
+    bool stationVideoReady = false, lastVideo = false;
+    // Called under tvMu. Music downloads never hold this lock.
+    auto updateStationCard = [&](int64_t now) {
+        const auto elapsed = now - stationCard.startMs;
+        const bool video = stationVideoReady && stationCard.clip.visibleAt(elapsed);
+        // Adjacent slides can repeat the same words but change visibility.
+        // Compare the rendered caption, keeping music credits independent.
+        const auto text = stationCard.cardCaption(now, video);
+        const auto credit = stationCard.cardText(now) == " " ? std::string{} : stationCard.cardCredit(now);
+        if (text.empty() || (text == lastSlide && credit == lastCredit && video == lastVideo))
+            return;
+        lastCredit = credit;
+        lastSlide = text;
+        lastVideo = video;
+        player.showStationCard(credit, text, video);
+    };
     misterplex::spelunkr::DayPaths dayPaths;
     std::string indexDay, attemptedDay;
     int64_t refreshIndexMs = 0;
@@ -2438,6 +2463,18 @@ int main(int argc, char** argv) {
             }
             player.setSpelunkrGuideOverlay(tvSess->guideOpen, tvSess->guideCursor, tvSess->guideViewStart,
                                            std::move(rows), tvSess->guideOpen ? formatGuideClock() : std::string());
+        };
+        // Caller holds tvMu and has verified the active station card.
+        auto showStationInfo = [&](int curIdx) {
+            // Skip intervening ads and cards in the banner's Next field.
+            const auto& ch = tvSess->lineup.channels[curIdx];
+            const auto now = spelunkrNowMs();
+            int64_t refresh = now + 15000;
+            const auto info = misterplex::spelunkr::timelineRow(
+                ch, tvSess->mans[curIdx], now, 0, refresh);
+            player.showSpelunkrBanner("CH " + std::to_string(ch.dial), ch.name, info.nowTitle);
+            player.setSpelunkrBannerMeta(info.source, info.nextTitle, info.remainingMin,
+                                         info.progressPct, formatGuideClock());
         };
         auto publishBannerMeta = [&](int chIdx, const misterplex::spelunkr::NowPlaying* npOpt = nullptr) {
             misterplex::owenb_osd::GuideSource src = misterplex::owenb_osd::GuideSource::None;
@@ -2609,6 +2646,14 @@ int main(int argc, char** argv) {
             misterplex::spelunkr::pluto_live::plutoRemuxSessionToken().clear();
         }
     };
+#if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
+    misterplex::spelunkr::StationVideo stationVideo;
+    // Under tvMu. Only rows without their own clip lend the fetcher to
+    // lookahead. A row with footage owns it exclusively on the play worker.
+    uint64_t preparedRow = 0, warmClipGeneration = 0;
+    bool rowHasClip = false;
+    misterplex::spelunkr::StationMusic stationMusic;
+#endif
     misterplex::spelunkr::PlayQueue playQ;
     if (misterplex::envFlagWanted("SPELUNKR")) {
         // Arm before lineup GET so pad Up/Down cannot open Plex browse (GH#411).
@@ -2619,7 +2664,13 @@ int main(int argc, char** argv) {
                 explicit PlayJobInFlightGuard(std::atomic<int>& c) : count(c) {
                     count.fetch_add(1, std::memory_order_acq_rel);
                 }
-                ~PlayJobInFlightGuard() { count.fetch_sub(1, std::memory_order_release); }
+                bool held = true;
+                void release() {
+                    if (held)
+                        count.fetch_sub(1, std::memory_order_release);
+                    held = false;
+                }
+                ~PlayJobInFlightGuard() { release(); }
             } playJobInFlightGuard(spelunkrPlayJobsInFlight);
             stopSpelunkrPlutoLiveRemux();
             const uint64_t gen = req.generation;
@@ -2628,14 +2679,26 @@ int main(int argc, char** argv) {
             // A same-generation hand-off (skip / cached landing) keeps it; the next
             // beginSpelunkrTune re-arms it.
             bool jobFailed = false;
+            misterplex::spelunkr::NowPlaying np0;
             auto pendingGuard = misterplex::spelunkr::SpelunkrPendingGuard(
-                gen, [&player, &jobFailed, &tvMu, &tvSess](uint64_t g) {
+                gen, [&](uint64_t g) {
                     bool current = false;
                     {
                         std::lock_guard<std::recursive_mutex> lock(tvMu);
                         current = tvSess && tvSess->tv.current(g);
                     }
-                    if (jobFailed || !current)
+                    if (current && np0.unavailable && !superseded()) {
+                        // The failure path may hold tvMu. Stop only here after
+                        // its locks have unwound, then recheck the generation.
+                        player.stop();
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        if (!tvStopping && tvSess && tvSess->tv.current(g) && !superseded()) {
+                            player.clearSpelunkrPending(g);
+                            stationCard = np0;
+                            lastSlide.clear();
+                            updateStationCard(spelunkrNowMs());
+                        }
+                    } else if (jobFailed || !current)
                         player.clearSpelunkrPending(g);
                 });
             auto tvCurrent = [&]() -> bool {
@@ -2656,6 +2719,15 @@ int main(int argc, char** argv) {
                 stopSpelunkrPlutoLiveRemux();
                 if (tJobSet)
                     stageMs("failed", true, detail.c_str());
+                if (np0.timetable && !np0.card) {
+                    std::fprintf(stderr, "misterplexd: spelunkr: holding dial=%d gen=%llu reason=%s\n",
+                                 np0.dial, static_cast<unsigned long long>(gen), detail.c_str());
+                    np0.holdUntilBoundary(detail.find("unsupported resolution") != std::string::npos
+                                              ? "unsupported resolution"
+                                              : detail.find("non-H.264") != std::string::npos
+                                                    ? "unsupported video format" : "");
+                    return;
+                }
                 bool recoverInputs = false;
                 {
                     std::lock_guard<std::recursive_mutex> lock(tvMu);
@@ -2907,7 +2979,6 @@ int main(int argc, char** argv) {
             if (cancelled() || !tvCurrent())
                 return;
             stageMs("manifest");
-            misterplex::spelunkr::NowPlaying np0;
             {
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
                 if (!relockPlayIndex())
@@ -2994,14 +3065,62 @@ int main(int argc, char** argv) {
                 // short commercial. Always return to air at the live boundary.
                 rowGeneration = gen;
                 rowEndMs = np0.endMs;
+#if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
+                rowHasClip = np.card && !np.clip.id.empty();
+                warmClipGeneration = 0;
+                if (rowHasClip)
+                    stationVideo.start(np.clip);
+                else
+                    stationVideo.cancel();
+#endif
+                stationCard = {};
+                stationVideoReady = false;
+                if (np.commercial || np.card)
+                    std::fprintf(stderr, "misterplexd: spelunkr: %s dial=%d gen=%llu remaining_ms=%lld seek_ms=%lld\n",
+                                 np.card ? "station card" : "video ad", np.dial, static_cast<unsigned long long>(gen),
+                                 static_cast<long long>(np.remainingMs), static_cast<long long>(np.seekMs()));
             }
             if (np.card) {
                 player.stop();
-                std::lock_guard<std::recursive_mutex> lock(tvMu);
-                if (!cancelled() && tvCurrent()) {
+                {
+                    std::lock_guard<std::recursive_mutex> lock(tvMu);
+                    if (cancelled() || !tvCurrent())
+                        return;
                     player.clearSpelunkrPending(gen);
-                    player.showSpelunkrBanner("CH " + std::to_string(np.dial), np.channelName, np.title, false);
+                    stationCard = np;
+                    for (auto& slide : stationCard.slides)
+                        slide.text = misterplex::spelunkr::stationChannelTags(std::move(slide.text), tvSess->lineup);
+                    lastSlide.clear();
+                    updateStationCard(spelunkrNowMs());
+                    if (req.viewerTune && tvSess->hasManifest(tvSess->tv.index()))
+                        showStationInfo(tvSess->tv.index());
                 }
+#if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
+                playJobInFlightGuard.release();  // allow guide refresh while the card is on air
+                // The tune deadline applies to startup only. Keep checking the
+                // generation throughout the break and yield on the next zap.
+                stationMusic.play(np, player, spelunkrNowMs, [&] {
+                    return superseded() || g_stop.load() || !tvCurrent() ||
+                           !misterplex::CoreGate::process().owenbOpen();
+                }, [&](int64_t ms, bool& active) {
+                    stationVideo.tick(ms, [&](const uint8_t* bytes, size_t n, bool key) {
+                        if (!active)
+                            active = player.beginDirectAudioSession(true);
+                        if (!active || !player.pushStationVideo(bytes, n))
+                            return false;
+                        if (key) {
+                            std::lock_guard<std::recursive_mutex> lock(tvMu);
+                            if (tvCurrent() && !stationVideoReady) {
+                                stationVideoReady = true;
+                                updateStationCard(spelunkrNowMs());
+                            }
+                        }
+                        return true;
+                    });
+                });
+                if (!np.clip.id.empty())
+                    stationVideo.cancel();
+#endif
                 return;
             }
             if (np.unsupported || (np.url.empty() && np.ok)) {
@@ -3022,6 +3141,8 @@ int main(int argc, char** argv) {
             int skips = 0;
             auto skipDead = [&](const misterplex::spelunkr::NowPlaying& cur) {
                 misterplex::spelunkr::NowPlaying next;
+                if (np0.timetable)
+                    return next;
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
                 if (!relockPlayIndex())
                     return next;
@@ -3061,6 +3182,8 @@ int main(int argc, char** argv) {
             int64_t itemSize = -1;
             std::string itemEtag;
             timeoutCanSkip = [&] {
+                if (np0.timetable)
+                    return false;
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
                 if (!tvSess || idx < 0 || idx >= static_cast<int>(tvSess->mans.size()))
                     return false;
@@ -3073,6 +3196,8 @@ int main(int argc, char** argv) {
                            static_cast<int>(misterplex::spelunkr::sharedSkipBudget(req) + 1), itemCount);
             };
             warmHeaderItem = [&] {
+                if (np0.timetable)
+                    return -1;
                 if (!np.url.empty() && headerCacheWarm(np.url, itemSize, itemEtag))
                     return np.itemIndex;
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
@@ -3257,25 +3382,38 @@ int main(int argc, char** argv) {
             zapRestartExtraMs->store(0, std::memory_order_relaxed);
             prefetchInFlight = true;
             // reviewer N9: backwhen Pluto startUnix=1 → huge schedule offset; never seek /yt-live.ts.
-            // Include time spent resolving the Archive locator. Keep a fallback
-            // item's own start when the scheduled recording is unavailable.
-            if (np.timetable && np.itemIndex == np0.itemIndex) {
-                const auto now = spelunkrNowMs();
-                if (now >= np0.endMs)
-                    return;  // the main-loop timer posts a fresh tune
-                if (now >= np0.startMs) {
-                    np.offsetMs = now - np0.startMs;
-                    np.remainingMs = np0.endMs - now;
-                }
-            }
-            const int64_t spelunkrOpenMs =
+            // Back When and manual seeks keep their own targets.
+            const bool onAir = np.timetable && np.itemIndex == np0.itemIndex && !plutoPrefetchItem;
+            int64_t spelunkrOpenMs =
                 misterplex::spelunkr::pluto_live::plutoSpelunkrOpenStartMs(np.url, np.seekMs());
+            std::function<int64_t()> scheduledSeek;
+            if (onAir) {
+                // Invoked synchronously inside prefetch. Keep the adopted
+                // session's requested start identical to the demux seek.
+                scheduledSeek = [&] {
+                    spelunkrOpenMs = np0.scheduledSeekAt(spelunkrNowMs());
+                    return spelunkrOpenMs;
+                };
+                if (scheduledSeek() < 0)
+                    return;
+            }
+            const auto beforeProbeMs = spelunkrOpenMs;
             auto prefetched = player.prefetchSpelunkr(
                 np.url, spelunkrOpenMs, archiveHttpHeaders(),
                 [&] { return cancelled() || !tvCurrent(); }, prefetchFail, prefetchTimedOut,
                 itemSize, itemEtag, gen, attempt, prefetchBudget, zapRestartExtraMs,
-                extendOnProgress);
+                extendOnProgress, std::move(scheduledSeek));
             prefetchInFlight = false;
+            if (onAir) {
+                if (spelunkrOpenMs < 0 || spelunkrNowMs() >= np0.endMs)
+                    return; // transition timer owns the next row
+                np.offsetMs = spelunkrOpenMs - np.fileBaseMs;
+                np.remainingMs = np.durationMs - np.offsetMs;
+                if (prefetched)
+                    std::fprintf(stderr, "misterplexd: spelunkr: sync dial=%d gen=%llu probe_advance_ms=%lld\n",
+                                 np.dial, static_cast<unsigned long long>(gen),
+                                 static_cast<long long>(spelunkrOpenMs - beforeProbeMs));
+            }
             auto tryPlutoLiveOpenRetry = [&](bool advanceTimeoutDeferred) -> bool {
                 if (!plutoPrefetchItem)
                     return false;
@@ -3355,6 +3493,10 @@ int main(int argc, char** argv) {
             if (misterplex::spelunkr::archiveLocatorGoneMessage(prefetchFail))
                 archiveCache.dropLocator(np.archiveId, np.file);
             if (!prefetched && prefetchFail.rfind("unsupported resolution", 0) == 0) {
+                if (np0.timetable) {
+                    fail(prefetchFail);
+                    return;
+                }
                 // Glass 85629316 zap4: 0x0 / fps=0 leftover string is a remux
                 // stall. Retry before the 1-item-live NO NEXT terminal.
                 if (tryPlutoLiveOpenRetry(false)) {
@@ -3404,6 +3546,10 @@ int main(int argc, char** argv) {
             // without the play loop's threads/locks/player. Any other prefetch failure falls
             // through unchanged to the fail() below.
             if (!prefetched && misterplex::spelunkr::shouldSkipOnNonH264(prefetchFail)) {
+                if (np0.timetable) {
+                    fail("non-H.264");
+                    return;
+                }
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
                 if (cancelled() || !tvCurrent())
                     return;
@@ -3535,6 +3681,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr,
                              "misterplexd: spelunkr: retain user OSD Video Output; no Progressive poke; "
                              "Aspect/Analog Aspect defaults only on Auto\n");
+                measureGeneration = onAir ? gen : 0;
+                measureOriginMs = np0.startMs - np0.fileBaseMs;
                 spelunkrPlayItemIndex.store(np.itemIndex, std::memory_order_release);
                 spelunkrPlayIdent.setFrom(np);
                 spelunkrPlayOffsetMs.store(misterplex::spelunkr::stampedPlayOffsetMs(np),
@@ -3630,6 +3778,10 @@ int main(int argc, char** argv) {
                 }
                 if (c == misterplex::PlaybackCommand::Info) {
                     const int curIdx = tvSess->tv.index();
+                    if (stationCard.card && tvSess->tv.current(rowGeneration) && tvSess->hasManifest(curIdx)) {
+                        showStationInfo(curIdx);
+                        return;
+                    }
                     const auto rows = tvSess->guideRows(spelunkrNowMs());
                     if (curIdx >= 0 && curIdx < static_cast<int>(rows.size())) {
                         const auto& g = rows[static_cast<size_t>(curIdx)];
@@ -3691,6 +3843,7 @@ int main(int argc, char** argv) {
                                                      ? tvSess->lineup.channels[static_cast<size_t>(to)].name
                                                      : "");
                         publishBannerMeta(to);
+                        r.viewerTune = true;
                         playQ.post(std::move(r));
                         tvHadCoreOpenOnce = true;  // browse-lane N-3 guide
                     }
@@ -3737,6 +3890,7 @@ int main(int argc, char** argv) {
                                              ? tvSess->lineup.channels[static_cast<size_t>(to)].name
                                              : "");
                 publishBannerMeta(to);
+                r.viewerTune = true;
                 playQ.post(std::move(r));
                 tvHadCoreOpenOnce = true;  // browse-lane N-3 zap
             });
@@ -7393,7 +7547,11 @@ int main(int argc, char** argv) {
                 }
                 {
                     const uint64_t armG = neighborPrefetchArmGen.load(std::memory_order_acquire);
-                    if (armG != 0 && tvSess && tvSess->tv.current(armG) &&
+                    // Leave the background worker free for the imminent row,
+                    // including a tune made inside the lookahead window.
+                    const bool imminent = armG == rowGeneration &&
+                        rowEndMs - spelunkrNowMs() <= misterplex::spelunkr::kRowLookaheadMs;
+                    if (armG != 0 && !imminent && tvSess && tvSess->tv.current(armG) &&
                         zapSteadyMs() >= neighborPrefetchArmMs.load(std::memory_order_acquire)) {
                         if (neighborPrefetchArmGen.exchange(0, std::memory_order_acq_rel) == armG &&
                             requestNeighborPrefetch)
@@ -7442,12 +7600,73 @@ int main(int argc, char** argv) {
             // Rejoin by wall clock even when no container EOF will arrive.
             {
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
+                if (measureGeneration && open && !tvStopping && tvSess->tv.current(measureGeneration) &&
+                    player.owenbDecodedPicture()) {
+                    bool measured = false;
+                    const auto media = player.mediaMs(&measured);
+                    if (measured) {
+                        const auto expected = spelunkrNowMs() - measureOriginMs;
+                        std::fprintf(stderr, "misterplexd: spelunkr: sync gen=%llu expected_ms=%lld "
+                                     "media_ms=%lld lag_ms=%lld\n", static_cast<unsigned long long>(measureGeneration),
+                                     static_cast<long long>(expected), static_cast<long long>(media),
+                                     static_cast<long long>(expected - media));
+                        measureGeneration = 0;
+                    }
+                }
+#if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
+                if (warmClipGeneration && (!open || tvStopping || !tvSess->tv.current(warmClipGeneration))) {
+                    stationVideo.cancel();
+                    warmClipGeneration = 0;
+                }
+                const auto nowAir = spelunkrNowMs();
+                const int currentIdx = tvSess->tv.index();
+                if (open && !tvStopping && tvSess->tv.current(rowGeneration) && preparedRow != rowGeneration &&
+                    nowAir < rowEndMs && rowEndMs - nowAir <= misterplex::spelunkr::kRowLookaheadMs &&
+                    (stationCard.card || spelunkrPlayGen.load() == rowGeneration) &&
+                    tvSess->hasManifest(currentIdx) && misterplex::spelunkr::neighborPrefetchWanted() &&
+                    neighborPrefetch.inFlight() == 0) {
+                    preparedRow = rowGeneration;
+                    const auto& channel = tvSess->lineup.channels[currentIdx];
+                    const auto next = misterplex::spelunkr::upcomingRow(
+                        channel, tvSess->mans[currentIdx], rowEndMs, nowAir);
+                    if (next.card && !rowHasClip && !next.clip.id.empty()) {
+                        stationVideo.start(next.clip);
+                        warmClipGeneration = rowGeneration;
+                        std::fprintf(stderr, "misterplexd: spelunkr: preload clip dial=%d lead_ms=%lld\n",
+                                     next.dial, static_cast<long long>(rowEndMs - nowAir));
+                    } else if (next.ok && !next.card && !next.archiveId.empty()) {
+                        misterplex::spelunkr::NeighborPrefetchSpec spec;
+                        spec.id = channel.id;
+                        spec.archiveId = next.archiveId;
+                        spec.file = next.file;
+                        spec.url = next.url;
+                        spec.moov = next.moov;
+                        misterplex::spelunkr::applyArchiveLocator(spec, archiveCache);
+                        if (misterplex::spelunkr::neighborSkipReason(spec, &archiveCache) ==
+                            misterplex::spelunkr::NeighborSkipReason::None) {
+                            std::fprintf(stderr, "misterplexd: spelunkr: preload header dial=%d lead_ms=%lld\n",
+                                         next.dial, static_cast<long long>(rowEndMs - nowAir));
+                            neighborPrefetch.request({std::move(spec)});
+                        }
+                    }
+                }
+#endif
+                if (stationCard.card && open && !tvStopping && tvSess->tv.current(rowGeneration))
+                    updateStationCard(spelunkrNowMs());
                 if (open && !tvStopping && tvSess->tv.current(rowGeneration) &&
                     spelunkrNowMs() >= rowEndMs && tvSess->hasManifest(tvSess->tv.index())) {
                     const int idx = tvSess->tv.index();
                     const auto gen = tvSess->tv.bumpGeneration();
+#if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
+                    if (warmClipGeneration == rowGeneration)
+                        warmClipGeneration = gen;
+#endif
                     auto r = misterplex::spelunkr::playRequestFor(tvSess->lineup, gen, idx);
-                    player.beginSpelunkrTune(gen, "CH " + std::to_string(r.dial), tvSess->lineup.channels[idx].name);
+                    const auto& channel = tvSess->lineup.channels[idx];
+                    const auto next = misterplex::spelunkr::nowPlayingOrFirst(
+                        channel, tvSess->mans[idx], spelunkrNowMs());
+                    player.beginSpelunkrTune(gen, "CH " + std::to_string(r.dial), channel.name,
+                                             next.card || next.commercial);
                     publishBannerMeta(idx);
                     playQ.post(std::move(r));
                 }

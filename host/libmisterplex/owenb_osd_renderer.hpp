@@ -119,12 +119,16 @@ struct UiModel {
     int spelunkrProgressPct = -1;
     std::string spelunkrBannerClock;
     bool spelunkrTuning = false;
+    bool scheduledBreak = false;  // retain pending/first-picture handling without a channel-change cue
     bool spelunkr = false;
+    std::string stationCredit, stationText;
+    bool stationVideo = false;
     bool adBreak = false;       // N14: full-screen stand-by card while Pluto's ad pod is dropped
     misterplex::AirplayNowPlayingState airplayAudio;
     int64_t bannerShowUntilMs = 0;
     int64_t bannerGoneMs = 0;
     void clearSpelunkrBannerFields() {
+        scheduledBreak = false;
         spelunkrTuning = false;
         spelunkrDial.clear();
         spelunkrName.clear();
@@ -187,13 +191,28 @@ struct UiModel {
         captionMediaMs = 0;
     }
 
+    // A tune can finish opening the stream while the viewer browses.
+    // The guide belongs to the Live TV session, independent of the decoder.
+    void resetForPlayback(bool liveTv) {
+        UiModel fresh;
+        fresh.spelunkr = liveTv;
+        if (liveTv && spelunkrGuideOpen) {
+            fresh.spelunkrGuideOpen = true;
+            fresh.spelunkrGuideCursor = spelunkrGuideCursor;
+            fresh.spelunkrGuideViewStart = spelunkrGuideViewStart;
+            fresh.spelunkrGuideClock = std::move(spelunkrGuideClock);
+            fresh.spelunkrGuideRows = std::move(spelunkrGuideRows);
+        }
+        *this = std::move(fresh);
+    }
+
     UiState resolve(int64_t now) const {
         auto applySpelunkrChrome = [&](UiState &u) {
             u.spelunkr = spelunkr;
             // GH#410: a hide deadline always wins. Stuck spelunkrTuning used to keep
             // the bar opaque after first picture if the stamp ran but tuning stuck.
             const bool timed = bannerGoneMs > 0;
-            const bool show = !spelunkrDial.empty() && (timed ? now < bannerGoneMs : spelunkrTuning);
+            const bool show = !scheduledBreak && !spelunkrDial.empty() && (timed ? now < bannerGoneMs : spelunkrTuning);
             if (show) {
                 u.spelunkrBanner.on = true;
                 u.spelunkrBanner.dial = spelunkrDial;
@@ -218,7 +237,8 @@ struct UiModel {
             u.spelunkrGuide.viewStart = spelunkrGuideViewStart;
             u.spelunkrGuide.clockText = spelunkrGuideClock;
             u.spelunkrGuide.rows = spelunkrGuideRows;
-            if (u.spelunkrGuide.open || menu.open || overscan.open || library.open ||
+            if (adBreak || (!stationText.empty() && spelunkrTuning) ||
+                u.spelunkrGuide.open || menu.open || overscan.open || library.open ||
                 (error != ErrorScreen::None && (errorUntilMs == 0 || now < errorUntilMs)))
                 u.spelunkrBanner = {};  // GH#410: other chrome; do not stack the 2 s bar
         };
@@ -330,6 +350,9 @@ struct UiModel {
         applySpelunkrChrome(s);
         // N14/N15: the ad-break stand-by card replaces the frozen frame (never over a pending tune or an error,
         // both returned above). The rest of the state rides along: planFrame lets menu / library / guide draw over it.
+        s.stationVideo = stationVideo;
+        s.stationCredit = stationCredit;
+        s.stationText = stationText;
         s.adBreak = adBreak;
         if (airplayAudio.active && !adBreak) {
             s.airplayAudio = airplayAudio;
@@ -422,6 +445,17 @@ public:
         });
     }
     // N14: Pluto ad pod dropped (on) / resumed (off). A new tune, a landing or a failed tune also clear it.
+    void setStationCard(const std::string& credit, const std::string& text, bool video = false) {
+        update([&](UiModel& m) {
+            // Discard the tune cue on entry. Subsequent slides, credits and
+            // video changes must not cancel or extend a viewer's Info timer.
+            if (m.stationText.empty() || text.empty() || m.spelunkrTuning)
+                m.clearSpelunkrBannerFields();
+            m.stationVideo = video;
+            m.stationCredit = credit;
+            m.stationText = text;
+        });
+    }
     void setAdBreak(bool on) { update([on](UiModel& m) { m.adBreak = on; }); }
     void setAirplayAudio(const misterplex::AirplayNowPlayingState& st) {
         update([st](UiModel& m) { m.airplayAudio = st; });
@@ -431,6 +465,9 @@ public:
     }
     void showSpelunkrLanding(const std::string& detail = {}) {
         update([&](UiModel& m) {
+            m.stationVideo = false;
+            m.stationCredit.clear();
+            m.stationText.clear();
             m.adBreak = false;
             m.airplayAudio.clear();
             // GH#648: a live picture for this tune must not be replaced by the
@@ -496,8 +533,11 @@ public:
     // Accept: card and PlexUI off, big chevron until the first picture.
     // label is the source line (pendingLoadingLine). Empty keeps the chevron alone.
     void armPlayPending(uint64_t gen, const std::string &label = {}, const std::string &dial = {},
-                        const std::string &name = {}) {
+                        const std::string &name = {}, bool scheduledBreak = false) {
         update([=](UiModel &m) {
+            m.stationVideo = false;
+            m.stationCredit.clear();
+            m.stationText.clear();
             m.adBreak = false;
             m.airplayAudio.clear();
             m.pending = true;
@@ -519,6 +559,7 @@ public:
             const int prevPct = sameDial ? m.spelunkrProgressPct : -1;
             const std::string prevClock = sameDial ? m.spelunkrBannerClock : std::string{};
             m.clearSpelunkrBannerFields();
+            m.scheduledBreak = scheduledBreak;
             m.spelunkrTuning = !dial.empty();
             m.spelunkrDial = dial;
             m.spelunkrName = name;
@@ -573,6 +614,9 @@ public:
     }
     void failSpelunkrTune(const std::string& detail) {
         update([&](UiModel& m) {
+            m.stationVideo = false;
+            m.stationCredit.clear();
+            m.stationText.clear();
             m.adBreak = false;
             m.airplayAudio.clear();
             m.pending = false;
@@ -581,6 +625,7 @@ public:
             m.error = ErrorScreen::None;
             m.errorDetail.clear();
             m.spelunkrTuning = true;
+            m.scheduledBreak = false;
             m.spelunkrTitle = detail;
             m.bannerShowUntilMs = 0;
             m.bannerGoneMs = 0;
@@ -619,6 +664,7 @@ public:
             m.spelunkrDial = dial;
             m.spelunkrName = name;
             m.spelunkrTitle = title;
+            m.scheduledBreak = false;  // Display and explicit notices always win.
             // P0 11-10 zap guide flash: a banner stamped while a zap is still pending (skip/supersede
             // notice, OSD-start replay) must keep the tune armed, or the expired banner drops resolve()
             // onto the "OPEN THE GUIDE" landing over the held picture until the next skip re-stamps it.

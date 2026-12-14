@@ -177,6 +177,8 @@ struct UiState {
     std::string pendingLabel;
     bool spelunkrStatic = false;
     uint32_t staticFrame = 0;
+    std::string stationCredit, stationText;
+    bool stationVideo = false;
     bool adBreak = false;       // N14: Pluto ad pod dropped -> full-screen stand-by card (ad_break_card.hpp)
     std::string idleHint;       // "" -> "Ready to cast"
     std::string idleName;       // the companion's device name ("" none)
@@ -218,7 +220,7 @@ struct UiState {
     bool anyVisible() const {
         return bar != Bar::Hidden || !chip.empty() || !toasts.empty() || error != ErrorScreen::None || menu.open ||
                idle || pending || library.open || surface || captionArmed || !caption1.empty() || !caption2.empty() ||
-               marker.visible() || overscan.open || spelunkrBanner.on || spelunkrGuide.open || airplayAudio.active
+               marker.visible() || overscan.open || spelunkrBanner.on || spelunkrGuide.open || !stationText.empty() || airplayAudio.active
 #ifndef MUT_ADBREAK_NOT_VISIBLE   // N15 root cause: a card-only state was "nothing visible" -> the overlay was hidden
                || adBreak
 #endif
@@ -292,7 +294,8 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
                          s.staticFrame,
                          int64_t(s.adBreak)};
     h = fnvMix(h, v, sizeof v);
-    for (const std::string* t : {&s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title, &s.idleHint,
+    h = fnvMix(h, &s.stationVideo, sizeof s.stationVideo);
+    for (const std::string* t : {&s.stationCredit, &s.stationText, &s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title, &s.idleHint,
                                  &s.idleName, &s.caption1, &s.caption2, &s.statusText, &s.pendingLabel})
         h = fnvMix(h, *t);
     const uint8_t capArm = s.captionArmed ? 1 : 0;
@@ -397,7 +400,8 @@ inline uint64_t screenKey(const UiState& s, const Layout& L) {
              {&s.airplayAudio.codec, &s.airplayAudio.title, &s.airplayAudio.artist, &s.airplayAudio.album})
             h = fnvMix(h, *t);
     }
-    for (const std::string* t : {&s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title,
+    h = fnvMix(h, &s.stationVideo, sizeof s.stationVideo);
+    for (const std::string* t : {&s.stationCredit, &s.stationText, &s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title,
                                  &s.idleHint, &s.idleName, &s.caption1, &s.caption2, &s.statusText})
         h = fnvMix(h, *t);
     const uint8_t capArm = s.captionArmed ? 1 : 0;
@@ -545,9 +549,62 @@ struct Surface {
 };
 
 // Text: 5x7 cells, 6 columns an advance, sy lines a glyph row, sx256 / 256 pixels a column.
+// Station bumpers use mixed case. Keep the menu's original font untouched.
+inline const uint8_t* stationGlyph(char ch) {
+    static constexpr uint8_t lower[][7] = {
+        {0,0,14,1,15,17,15}, {16,16,30,17,17,17,30}, {0,0,15,16,16,16,15},
+        {1,1,15,17,17,17,15}, {0,0,14,17,31,16,14}, {6,9,8,28,8,8,8},
+        {0,15,17,17,15,1,14}, {16,16,30,17,17,17,17}, {4,0,12,4,4,4,14},
+        {2,0,6,2,2,18,12}, {16,16,18,20,24,20,18}, {12,4,4,4,4,4,14},
+        {0,0,26,21,21,21,21}, {0,0,30,17,17,17,17}, {0,0,14,17,17,17,14},
+        {0,30,17,17,30,16,16}, {0,15,17,17,15,1,1}, {0,0,22,25,16,16,16},
+        {0,0,15,16,14,1,30}, {8,8,28,8,8,9,6}, {0,0,17,17,17,19,13},
+        {0,0,17,17,17,10,4}, {0,0,17,17,21,21,10}, {0,0,17,10,4,10,17},
+        {0,17,17,17,15,1,14}, {0,0,31,2,4,8,31}
+    };
+    static constexpr uint8_t note[] = {7,5,7,5,5,27,24};
+    static constexpr uint8_t sound[] = {4,31,10,31,14,10,14}; // 音
+    static constexpr uint8_t music[] = {4,21,14,21,31,14,21}; // 楽
+    static constexpr uint8_t at[] = {14,17,23,21,23,16,14};
+    if (ch == '\x04') return sound;
+    if (ch == '\x05') return music;
+    static constexpr uint8_t left[] = {14,8,8,8,8,8,14};
+    static constexpr uint8_t right[] = {14,2,2,2,2,2,14};
+    if (ch == '[') return left;
+    if (ch == ']') return right;
+    if (ch == '@') return at;
+    if (ch == '\x03')
+        return note;
+    return ch >= 'a' && ch <= 'z' ? lower[ch - 'a'] : osdGlyph(ch);
+}
+
+inline std::string stationTextForFont(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        const auto c = uint8_t(text[i++]);
+        if (c < 128) {
+            out += c >= 32 ? char(c) : ' ';
+            continue;
+        }
+        const auto start = i - 1;
+        while (i < text.size() && (uint8_t(text[i]) & 0xc0) == 0x80)
+            ++i;
+        const auto symbol = text.substr(start, i - start);
+        if (symbol == "音") out += '\x04';
+        else if (symbol == "楽") out += '\x05';
+        else if (symbol == "·") out += '\x02';
+        else if (symbol == "’" || symbol == "‘") out += '\'';
+        else if (symbol == "“" || symbol == "”") out += '"';
+        else if (symbol == "—" || symbol == "–") out += '-';
+        else out += ' ';
+    }
+    return out;
+}
+
 struct Font {
     int sy = 3;
     int sx256 = 768;
+    bool station = false;
     int colX(int c) const { return (c * sx256 + 128) >> 8; }
     int width(const std::string& t) const { return t.empty() ? 0 : colX(int(t.size()) * 6 - 1); }
     int height() const { return 7 * sy; }
@@ -571,7 +628,7 @@ struct Font {
         for (size_t i = 0; i < t.size(); ++i) {
             if (maxW >= 0 && colX(int(i) * 6) >= maxW)
                 break;
-            const uint8_t* rows = osdGlyph(t[i]);
+            const uint8_t* rows = station ? stationGlyph(t[i]) : osdGlyph(t[i]);
             for (int r = 0; r < 7; ++r)
                 for (int col = 0; col < 5; ++col)
                     if (rows[r] & (0x10 >> col)) {
@@ -1183,7 +1240,7 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.spelunkrBanner = spelunkrBannerRect(L, f.pad, fh);
     }
 #ifndef MUT_ADBREAK_NO_CARD
-    if (s.adBreak && s.error == ErrorScreen::None) {
+    if ((s.adBreak || !s.stationText.empty()) && s.error == ErrorScreen::None) {
         // N14/N15: the stand-by card is the whole field; the play bar, captions, markers and the idle card sit
         // out. Menu, library and the Spelunkr guide stay (FPGA Bug nit on 5f9571b4): they draw over the card.
         f.idleField = true;
@@ -1194,7 +1251,8 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.scrubThumb = {};
         f.markerBtn = {};
         f.markerCard = {};
-        f.spelunkrBanner = {};
+        if (s.adBreak || s.spelunkrBanner.tuning)
+            f.spelunkrBanner = {};
 #ifdef MUT_ADBREAK_HIDES_MENU   // mutant: the card hides menu, library and guide (N14 behaviour)
         f.menu = {};
         f.lib = {};
@@ -1299,6 +1357,60 @@ inline void drawOutlinedText(Surface& S, const Font& F, int x, int y, const std:
         }
     }
     F.draw(S, x, y, t, kFg);
+}
+
+// Preserve the channel badge as one word during line wrapping. Tabs are
+// private to this layout pass, after stationTextForFont strips controls.
+inline std::string stationCaptionLayout(const std::string& text) {
+    auto out = stationTextForFont(text);
+    for (size_t i = 0; (i = out.find("[CH ", i)) != std::string::npos; ++i) {
+        const auto end = out.find(']', i);
+        if (end == std::string::npos)
+            break;
+        const auto sep = out.find('|', i);
+        if (sep < end) {
+            std::replace(out.begin() + i, out.begin() + end, ' ', '\t');
+            i = end;
+        }
+    }
+    return out;
+}
+
+inline void drawStationLine(Surface& surface, const Font& font, int x, int y, std::string line,
+                            bool video, bool even) {
+    std::replace(line.begin(), line.end(), '\t', ' ');
+    auto at = [&](size_t n) { return x + font.colX(int(n) * 6); };
+    const int edge = even ? 2 : 1;
+    const Rgba border = video ? kFg : Rgba{255, 210, 52, 255};
+    auto box = [&](int l, int t, int r, int b) {
+        surface.fill({l, t, r-l, edge}, border, false);
+        surface.fill({l, b-edge, r-l, edge}, border, false);
+        surface.fill({l, t, edge, b-t}, border, false);
+        surface.fill({r-edge, t, edge, b-t}, border, false);
+    };
+    size_t pos = 0;
+    while (true) {
+        const auto open = line.find("[CH ", pos);
+        if (open == std::string::npos)
+            break;
+        const auto close = line.find(']', open);
+        const auto sep = line.find('|', open);
+        if (close == std::string::npos || sep >= close)
+            break;
+        font.draw(surface, at(pos), y, line.substr(pos, open - pos), kFg);
+        const auto dial = line.substr(open + 1, sep - open - 1);
+        Font num = font;
+        num.sy = std::max(even ? 2 : 1, font.sy / 2);
+        num.sx256 = std::max(256, font.sx256 * 3 / 4);
+        const int cy = evenUp(y + (font.height() - num.height()) / 2, even);
+        const int cx = (at(open + 1) + at(sep) - num.width(dial)) / 2;
+        box(at(open) + 1, y - 3, at(close + 1) - 2, y + font.height() + 3);
+        box(cx - 2, cy - edge - 1, cx + num.width(dial) + 2, cy + num.height() + edge + 1);
+        num.draw(surface, cx, cy, dial, kFg);
+        font.draw(surface, at(sep + 1), y, line.substr(sep + 1, close - sep - 1), kFg);
+        pos = close + 1;
+    }
+    font.draw(surface, at(pos), y, line.substr(pos), kFg);
 }
 
 inline void paintCaption(Surface& S, const UiState& s, const Layout& L, const Frame& f) {
@@ -3084,7 +3196,49 @@ inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f)
     S.reset(L.W, std::max(0, first), last < 0 ? 0 : last - first + 1, L.evenLines);
     if (last < 0)
         return;
-    if (f.idleField && s.adBreak && !s.overscan.open) {
+    if (f.idleField && !s.stationText.empty() && !s.overscan.open) {
+        // The guide and Program menu are composited over this field below.
+        if (!s.stationVideo)
+            S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
+        Font font = f.font;
+        font.station = true;
+        if (L.H <= 288)
+            font.sy = 2;
+        const auto& safe = L.safe;
+        const int center = safe.y + safe.h / 2;
+        Font small = inPlayFont(font, L.evenLines);
+        small.sx256 = std::max(256, std::min(small.sx256, safe.w * 256 / (6 * 62)));
+        if (L.H <= 288 && !L.evenLines)
+            small.sy = 1;
+        const int footerStep = small.height() + 4;
+        const int indent = small.colX(10);
+        const auto credit = wrapGuideLines(small, stationTextForFont(s.stationCredit), safe.w - indent, 2);
+        const int bottom = safe.y + safe.h - int(credit.size()) * footerStep;
+        const auto text = stationCaptionLayout(s.stationText);
+        font.sx256 = std::max(256, std::min(font.sx256, safe.w * 256 / (6 * 43)));
+        const int step = font.height() + 6;
+        const int top = f.spelunkrBanner.empty() ? safe.y : f.spelunkrBanner.bottom() + 4;
+        const auto lines = wrapGuideLines(font, text, safe.w, std::max(1, (bottom - top) / step));
+        int y = std::max(top, std::min(center - int(lines.size()) * step / 2, bottom - int(lines.size()) * step));
+        for (const auto& line : lines) {
+            const int x = safe.x + (safe.w - font.width(line)) / 2;
+            if (s.stationVideo && line != " ")
+                S.fill({x - 4, y - 4, font.width(line) + 8, font.height() + 8}, Rgba{0, 0, 0, 175}, false);
+            drawStationLine(S, font, x, evenUp(y, L.evenLines), line, s.stationVideo, L.evenLines);
+            y += step;
+        }
+        if (!credit.empty()) {
+            y = bottom;
+            if (s.stationVideo)
+                S.fill({safe.x - 4, y - 2, safe.w + 8, int(credit.size()) * footerStep + 4},
+                       Rgba{0, 0, 0, 175}, false);
+            small.draw(S, safe.x, evenUp(y, L.evenLines), "\x03", Rgba{255, 233, 44, 255});
+            for (const auto& line : credit) {
+                small.draw(S, safe.x + indent, evenUp(y, L.evenLines), line, kFg);
+                y += footerStep;
+            }
+        }
+    } else if (f.idleField && s.adBreak && !s.overscan.open) {
         paintAdBreakCard(S, L);   // the field; menu / library / guide are painted over it below
     } else if (f.idleField && s.airplayAudio.active && !s.overscan.open && s.error == ErrorScreen::None) {
         paintAirplayNowPlaying(S, s, L);   // full-screen AirPlay Now Playing; menu / library / toasts paint over it

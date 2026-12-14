@@ -447,6 +447,7 @@ inline bool buildBackWhenSection(const BackWhenLineup& lu, const std::vector<Bac
         Channel ch;
         ch.id = src.id;
         ch.name = src.name;
+        ch.description = src.blurb;
         ch.dial = backWhenDial(src.num);
         ch.family = src.cat;
         ch.section = kBackWhenSection;
