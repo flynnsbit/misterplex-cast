@@ -2501,7 +2501,14 @@ int main(int argc, char** argv) {
                     rows[i] = misterplex::spelunkr::timelineRow(session.lineup.channels[i], session.mans[i],
                                                                now, guideSelection.timeMs, guideRefreshAt,
                                                                guideSelection.channel && i == session.guideCursor,
-                                                               extraGuideDay(i), i == guidePlayingIndex);
+                                                               extraGuideDay(i), i == guidePlayingIndex,
+                                                               guideSelection.details && i == session.guideCursor);
+                // Missing metadata and station breaks leave the grid active.
+                if (guideSelection.details) {
+                    const int idx = session.guideCursor;
+                    guideSelection.details = idx >= first && idx < last && rows[idx].track &&
+                                             !rows[idx].track->programInfo.empty();
+                }
             }
             player.setSpelunkrGuideOverlay(session.guideOpen, session.guideCursor, session.guideViewStart,
                                            std::move(rows), session.guideOpen ? misterplex::owenb_osd::guideTime(now) : "");
@@ -3815,11 +3822,16 @@ int main(int argc, char** argv) {
                 if (c == misterplex::PlaybackCommand::GuideClose) {
                     // Idempotent close under tvMu so a companion GuideToggle cannot
                     // turn an OSD "close" back into an open (browse-lane #646 P3-1).
-                    if (misterplex::spelunkr::applyGuideClose(tvSess->guideOpen))
+                    if (guideSelection.dismissDetails() || misterplex::spelunkr::applyGuideClose(tvSess->guideOpen))
                         publishGuide();
                     return;
                 }
                 if (c == misterplex::PlaybackCommand::Info) {
+                    if (tvSess->guideOpen) {
+                        guideSelection.details = !guideSelection.details;
+                        publishGuide();
+                        return;
+                    }
                     const int curIdx = tvSess->tv.index();
                     if (stationCard.card && tvSess->tv.current(rowGeneration) && tvSess->hasManifest(curIdx)) {
                         showStationInfo(curIdx);
@@ -3844,6 +3856,7 @@ int main(int argc, char** argv) {
                         player.setSpelunkrDeferResume(false);
                     });
                     const int delta = (c == misterplex::PlaybackCommand::ChannelDown) ? 1 : -1;
+                    guideSelection.details = false;
                     int from = tvSess->guideCursor;
                     if (from < 0)
                         from = tvSess->tv.index();
@@ -3872,12 +3885,14 @@ int main(int argc, char** argv) {
                 if (tvSess->guideOpen && (c == misterplex::PlaybackCommand::PageUp ||
                                           c == misterplex::PlaybackCommand::PageDown)) {
                     const int delta = (c == misterplex::PlaybackCommand::PageDown) ? 1 : -1;
-                    if (tvSess->pageGuide(delta, player.spelunkrGuidePageRows()))
+                    if (tvSess->pageGuide(delta, player.spelunkrGuidePageRows())) {
+                        guideSelection.details = false;
                         publishGuide();
+                    }
                     return;
                 }
                 if (c == misterplex::PlaybackCommand::GuideTune) {
-                    if (tvSess->guideOpen && !guideSelection.acceptLive()) {
+                    if (tvSess->guideOpen && (guideSelection.dismissDetails() || !guideSelection.acceptLive())) {
                         publishGuide();
                         return;
                     }

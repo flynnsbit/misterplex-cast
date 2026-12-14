@@ -302,6 +302,7 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
                 h = fnvMix(h, &t.playing, sizeof t.playing);
                 h = fnvMix(h, t.timeRange);
                 h = fnvMix(h, t.channelInfo);
+                h = fnvMix(h, t.programInfo);
                 for (const auto& cell : t.cells) {
                     const int64_t edges[] = {cell.startMs, cell.endMs};
                     h = fnvMix(h, edges, sizeof edges);
@@ -2817,6 +2818,28 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
         g.featTitleFont.draw(S, g.featRect.x + g.innerPad, fy, "LOADING LINEUP...", kGuideMuted);
     }
 
+    auto drawDescription = [&](int x, int w, const std::string& text) {
+        const auto& font = g.chFont;
+        const int pad = 2 * g.innerPad;
+        const int width = std::max(0, w - 2 * pad);
+        const int pitch = evenUp(font.height() + (g.is240p ? 2 : 4), L.evenLines);
+        const int y = evenUp(g.gridRect.y + g.rowTopPad, L.evenLines);
+        const int count = (g.gridRect.bottom() - y + pitch - font.height()) / pitch;
+        S.fill({x, g.gridRect.y, w, g.gridRect.h}, kGuideFeatBg, L.evenLines);
+        const auto lines = wrapGuideLines(font, upper(text), width, count);
+        for (size_t i = 0; i < lines.size(); ++i)
+            font.draw(S, x + pad, y + int(i) * pitch, lines[i], kFg, width);
+    };
+    // Keep the selected title and airtime above a full-width synopsis.
+    if (axis && !axis->programInfo.empty()) {
+        const auto& font = g.chFont;
+        S.fill(g.colHdrRect, kGuideColHdrBg, L.evenLines);
+        const int top = evenUp(g.colHdrRect.y + std::max(0, (g.colHdrRect.h - font.height()) / 2), L.evenLines);
+        font.draw(S, g.gridRect.x + 2 * g.innerPad, top, "PROGRAM INFO", kGuideGold, g.gridRect.w);
+        drawDescription(g.gridRect.x, g.gridRect.w, axis->programInfo);
+        return;
+    }
+
     // Shared local time axis across every row.
     const int progX = g.gridRect.x + g.chColW + g.border;
     const int progW = std::max(0, g.gridRect.right() - progX);
@@ -2990,16 +3013,7 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
     }
 
     if (channelFocus) {
-        const auto& font = g.chFont;
-        const int pad = 2 * g.innerPad;
-        const int width = std::max(0, progW - 2 * pad);
-        const int pitch = evenUp(font.height() + (g.is240p ? 2 : 4), L.evenLines);
-        const int y = evenUp(g.gridRect.y + g.rowTopPad, L.evenLines);
-        const int count = (g.gridRect.bottom() - y + pitch - font.height()) / pitch;
-        S.fill({progX, g.gridRect.y, progW, g.gridRect.h}, kGuideFeatBg, L.evenLines);
-        const auto lines = wrapGuideLines(font, upper(axis->channelInfo), width, count);
-        for (size_t i = 0; i < lines.size(); ++i)
-            font.draw(S, progX + pad, y + int(i) * pitch, lines[i], kFg, width);
+        drawDescription(progX, progW, axis->channelInfo);
     } else if (showNow) {
         const int x = nowX;
         const int h = g.is240p ? 2 : 4;

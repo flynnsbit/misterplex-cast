@@ -33,7 +33,7 @@ struct GuideDay {
     struct Listing {
         int64_t start, end;
         bool program;
-        std::string title;
+        std::string title, description;
     };
     std::string path;
     std::vector<Listing> rows;
@@ -44,7 +44,7 @@ struct GuideDay {
             int64_t start, end;
             if (guideInterval(item, start, end))
                 rows.push_back({start, end, guideProgram(item),
-                                item.commercial || item.ad ? "Commercial" : item.title});
+                                item.commercial || item.ad ? "Commercial" : item.title, item.description});
         }
     }
 };
@@ -58,13 +58,13 @@ inline void visitGuide(const Manifest& man, const GuideDay* extra, Visitor visit
         int64_t start, end;
         if (guideInterval(item, start, end)) {
             covered = std::max(covered, end);
-            visit(start, end, guideProgram(item), item.title, item.ad || item.commercial);
+            visit(start, end, guideProgram(item), item.title, item.ad || item.commercial, item.description);
         }
     }
     if (extra && extra->path != man.dayPath)
         for (const auto& row : extra->rows)
             if (row.end > covered)
-                visit(std::max(covered, row.start), row.end, row.program, row.title, false);
+                visit(std::max(covered, row.start), row.end, row.program, row.title, false, row.description);
 }
 
 inline int64_t moveGuideTime(const Manifest& man, int64_t now, int64_t selected, bool later,
@@ -72,7 +72,7 @@ inline int64_t moveGuideTime(const Manifest& man, int64_t now, int64_t selected,
     const auto focus = selected ? selected : now;
     const auto edge = guideOrigin(now, now);
     int64_t target = 0;
-    visitGuide(man, extra, [&](int64_t start, int64_t end, bool program, const std::string&, bool) {
+    visitGuide(man, extra, [&](int64_t start, int64_t end, bool program, const std::string&, bool, const std::string&) {
         if (!program || start - now > kDayMs)
             return;
         // Live is a stop in both directions, including during a station break.
@@ -103,6 +103,14 @@ struct GuideSelection {
     int64_t timeMs = 0;
     bool channel = false;
     bool past = false;
+    bool details = false;
+
+    bool dismissDetails() {
+        if (!details)
+            return false;
+        details = false;
+        return true;
+    }
 
     void followClock(int64_t now) {
         if (timeMs && (past ? timeMs < guideOrigin(now, now) : timeMs <= now)) {
@@ -121,6 +129,7 @@ struct GuideSelection {
     }
 
     void move(const Manifest* man, int64_t now, bool right, const GuideDay* extra = nullptr) {
+        details = false;
         followClock(now);
         if (channel) {
             channel = !right;
@@ -136,15 +145,13 @@ struct GuideSelection {
 inline owenb_osd::FormattedGuideRow timelineRow(const Channel& channel, const Manifest& man,
                                                 int64_t now, int64_t selected, int64_t& refreshAt,
                                                 bool channelFocus = false, const GuideDay* extra = nullptr,
-                                                bool playing = false) {
+                                                bool playing = false, bool details = false) {
     using namespace owenb_osd;
     auto track = std::make_shared<GuideTrack>();
     track->playing = playing;
     const auto focus = selected ? selected : now;
     const auto origin = guideOrigin(now, focus);
-    if (channelFocus) {
-        auto& text = track->channelInfo;
-        text = channel.description.empty() ? "No description available" : channel.description;
+    auto guideText = [](std::string text) {
         for (auto& c : text)
             if (c == '\r' || c == '\n' || c == '\t') c = ' ';
         for (const char* dash : {"\xe2\x80\x93", "\xe2\x80\x94"}) {
@@ -152,7 +159,10 @@ inline owenb_osd::FormattedGuideRow timelineRow(const Channel& channel, const Ma
             while ((pos = text.find(dash, pos)) != std::string::npos)
                 text.replace(pos++, 3, "-");
         }
-    }
+        return text;
+    };
+    if (channelFocus)
+        track->channelInfo = guideText(channel.description.empty() ? "No description available" : channel.description);
     track->nowMs = now;
     track->focusMs = focus;
     track->originMs = origin;
@@ -161,13 +171,16 @@ inline owenb_osd::FormattedGuideRow timelineRow(const Channel& channel, const Ma
     int64_t from = 0, to = 0, nextStart = 0;
     bool timed = false;
     int64_t breakStart = 0, breakEnd = 0;
-    visitGuide(man, extra, [&](int64_t start, int64_t end, bool program, const std::string& name, bool ad) {
+    visitGuide(man, extra, [&](int64_t start, int64_t end, bool program, const std::string& name,
+                               bool ad, const std::string& description) {
         timed = true;
         track->coverageEndMs = std::max(track->coverageEndMs, end);
         if (start > now) refreshAt = std::min(refreshAt, start);
         if (end > now) refreshAt = std::min(refreshAt, end);
         if (start <= focus && focus < end) {
             current = &name;
+            if (details && program && !channelFocus)
+                track->programInfo = guideText(description);
             commercial = ad;
             from = start;
             to = end;

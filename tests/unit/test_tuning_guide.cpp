@@ -33,8 +33,8 @@ int main() {
         assert(obRoute(ObNav::Up, s).cmd == PlaybackCommand::ChannelUp);
         assert(obRoute(ObNav::Down, s).cmd == PlaybackCommand::ChannelDown);
         s.spelunkrGuideOpen = true;
-        assert(obRoute(menu, s).cmd == PlaybackCommand::GuideClose);
-        assert(obRoute(display, s).cmd == PlaybackCommand::GuideClose);
+        assert(obRoute(menu, s).cmd == PlaybackCommand::Info);
+        assert(obRoute(display, s).cmd == PlaybackCommand::Info);
         assert(obRoute(ObNav::Select, s).cmd == PlaybackCommand::GuideTune);
         assert(obRoute(ObNav::Right, s).cmd == PlaybackCommand::GuideLater);
         assert(obRoute(ObNav::Left, s).cmd == PlaybackCommand::GuideEarlier);

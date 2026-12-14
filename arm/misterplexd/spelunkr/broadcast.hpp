@@ -466,6 +466,7 @@ struct Item {
     bool ad = false;
     bool playable = true;
     std::string flag;  // unsupported banner text when playable is false
+    std::string description;
 };
 
 struct Manifest {

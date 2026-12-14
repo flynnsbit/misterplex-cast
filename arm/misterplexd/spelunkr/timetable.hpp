@@ -187,6 +187,8 @@ inline bool parseTimetableDay(const std::string& body, const std::string& id, co
             it.fileBaseMs = base + in;
             it.commercial = type == "ad";
             it.title = type == "ad" ? "A word from the past" : jsonStr(media->get("title"));
+            if (!it.commercial)
+                it.description = jsonStr(media->get("description"));
             it.year = jsonStr(media->get("year"));
             it.moov = rowMillis(media->get("moov"), 0);
         } else if (type == "break" || type == "upnext") {

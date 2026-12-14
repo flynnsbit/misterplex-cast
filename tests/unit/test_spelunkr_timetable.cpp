@@ -31,7 +31,7 @@ int main() {
 
     const std::string body = R"({"format":1,"engine":5,"channel":"one","day":"2026-12-13","rows":[
         {"type":"tape","startMs":1797119999875,"lengthMs":1000,"inMs":50,
-         "tape":{"url":"https://archive.org/download/id/a%20b.mp4","fileStartMs":12000,"title":"A"}},
+         "tape":{"url":"https://archive.org/download/id/a%20b.mp4","fileStartMs":12000,"title":"A","description":"Story"}},
         {"type":"break","startMs":1797120000875,"lengthMs":2000,"standByMs":100,
          "music":[{"url":"https://audio.spelunkr.tv.evil/a.mp3","fromMs":0,"toMs":10},
                   {"url":"https://audio.spelunkr.tv/a.mp3","fromMs":5,"toMs":2500},
@@ -49,6 +49,7 @@ int main() {
     Manifest m;
     const auto path = paths.at("one");
     assert(parseTimetableDay(body, "one", path, midnight, m));
+    assert(m.items.front().description == "Story" && m.items.back().description.empty());
     assert(!parseTimetableDay(body, "two", path, midnight, m));
     assert(!parseTimetableDay(body, "one", path, midnight + kDayMs, m));
     for (const auto& bad : {"0", "-1", "9223372036854775807", "999", "1001", "1.5"}) {

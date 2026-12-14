@@ -717,14 +717,14 @@ inline ObRoute obRoute(ObNav n, const ObMenuState& s) {
 #endif
     if (s.spelunkrTv) {
       // Unified controller map: Start opens the sub-menu, X (and Home/Select) toggles
-      // the Streaming Guide, Y shows the channel info banner (or closes an open guide),
+      // the Streaming Guide, Y shows the banner or guide synopsis,
       // B closes an open guide (never pops it open), A tunes/opens guide.
       if (n == ObNav::Menu)
         return {ObRouteKind::OpenMenu, PlaybackCommand::None};
       if (n == ObNav::Info || n == ObNav::Home)
         return cmd(PlaybackCommand::GuideToggle);
       if (n == ObNav::Aux)
-        return cmd(s.spelunkrGuideOpen ? PlaybackCommand::GuideClose : PlaybackCommand::Info);
+        return cmd(PlaybackCommand::Info);
       if (n == ObNav::Back)
         return s.spelunkrGuideOpen ? cmd(PlaybackCommand::GuideClose) : ObRoute{};
       if (s.spelunkrGuideOpen) {

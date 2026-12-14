@@ -53,6 +53,7 @@ struct GuideTrack {
     int64_t breakStartMs = 0, breakEndMs = 0;
     std::vector<GuideCell> cells;
     std::string timeRange;
+    std::string programInfo;  // Selected listing while Display is open.
     std::string channelInfo;  // Nonempty only while the channel column has focus.
 };
 

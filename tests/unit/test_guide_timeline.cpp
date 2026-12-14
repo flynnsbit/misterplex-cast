@@ -20,10 +20,10 @@ int main() {
         man.items.push_back(i);
         return man.items.back();
     };
-    add(-5, 15, "First");
+    add(-5, 15, "First").description = "An episode\nsummary";
     add(10, 1, "Station break").playable = false;
     add(11, 2, "Ad").commercial = true;
-    add(13, 20, "Second");
+    add(13, 20, "Second").description = "Later episode";
     add(33, 87, "Second");
     add(120, 30, "Outside");
     const auto now = base + 5 * minute;
@@ -31,6 +31,14 @@ int main() {
     auto live = timelineRow(ch, man, now, 0, refresh);
     assert(refresh == base + 10 * minute);
     assert(live.nowTitle == "First" && live.nextTitle == "Second");
+    auto synopsis = [&](int64_t focus) {
+        return timelineRow(ch, man, now, focus, refresh, false, nullptr, false, true).track->programInfo;
+    };
+    assert(live.track->programInfo.empty());
+    assert(synopsis(0) == "An episode summary");
+    assert(synopsis(base + 13 * minute) == "Later episode");
+    for (int t : {10, 11, 33})
+        assert(synopsis(base + t * minute).empty());
     assert(live.remainingMin == 5 && live.progressPct == 66);
     assert(live.track->cells.size() == 3 && live.track->originMs == base);
     const auto& cells = live.track->cells;
@@ -66,9 +74,12 @@ int main() {
     // Left may reach a clipped show, never an earlier viewport. Live is
     // always a stop between past and future, even during an ad.
     GuideSelection cursor;
+    cursor.details = true;
+    assert(cursor.dismissDetails() && !cursor.dismissDetails());
+    cursor.details = true;
     const auto adTime = base + 11 * minute;
     cursor.move(&man, adTime, false);
-    assert(cursor.past && cursor.timeMs == base && !cursor.channel);
+    assert(cursor.past && cursor.timeMs == base && !cursor.channel && !cursor.details);
     auto old = timelineRow(ch, man, adTime, cursor.timeMs, refresh, false, nullptr, true);
     assert(old.nowTitle == "First" && old.track->playing && !live.track->playing);
     assert(old.track->originMs == base && old.track->focusMs < old.track->nowMs);
@@ -130,6 +141,7 @@ int main() {
     gap.title = "Station break";
     tomorrow.items.push_back(gap);
     const auto nextStart = gap.rowStartMs + gap.rowLengthMs;
+    repeated.description = "Tomorrow";
     repeated.rowStartMs = nextStart;
     tomorrow.items.push_back(repeated);
     GuideDay extra(tomorrow);
@@ -138,6 +150,8 @@ int main() {
     assert(joined.track->cells.size() == 2);
     assert(joined.track->cells[1].startMs == nextStart);
     assert(joined.track->cells[0].endMs == gap.rowStartMs);
+    assert(timelineRow(ch, today, before, nextStart, refresh, false, &extra, false, true)
+               .track->programInfo == "Tomorrow");
     assert(joined.nextTitle == "Repeat");
     assert(moveGuideTime(today, before, 0, true, &extra) == nextStart);
     assert(moveGuideTime(today, before, nextStart, false, &extra) == 0);
@@ -164,7 +178,26 @@ int main() {
         r.w = r.picW = h == 720 ? 1280 : 720;
         r.h = r.picH = h;
         r.interlaced = h == 480;
-        const auto g = planSpelunkrGuide(layoutFor(r));
+        const auto layout = layoutFor(r);
+        const auto g = planSpelunkrGuide(layout);
+        UiState ui;
+        ui.spelunkrGuide.open = true;
+        ui.spelunkrGuide.cursor = 0;
+        ui.spelunkrGuide.rows.resize(1);
+        auto& row = ui.spelunkrGuide.rows.front();
+        row.dial = "302";
+        row.nowTitle = live.nowTitle;
+        row.track = live.track;
+        const auto grid = contentKey(ui, layout);
+        Surface a, b;
+        paint(a, ui, layout, planFrame(ui, layout));
+        row.track = timelineRow(ch, man, now, 0, refresh, false, nullptr, false, true).track;
+        assert(contentKey(ui, layout) != grid);
+        paint(b, ui, layout, planFrame(ui, layout));
+        assert(a.px != b.px);
+        const int pitch = evenUp(g.chFont.height() + (g.is240p ? 2 : 4), layout.evenLines);
+        const auto lines = wrapGuideLines(g.chFont, std::string(240, 'W'), g.gridRect.w - 4*g.innerPad, 100);
+        assert(int(lines.size()) * pitch + g.rowTopPad <= g.gridRect.h);
         assert(g.visibleRows >= 4 && g.gridRect.bottom() <= g.panel.bottom());
         assert(g.rowTopPad + g.showFont.height() * 2 + g.rowMidGap + g.border <= g.rowH);
         assert(!r.interlaced || !(g.rowH % 2));
