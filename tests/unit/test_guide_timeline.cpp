@@ -193,9 +193,17 @@ int main() {
         row.dial = "302";
         row.nowTitle = live.nowTitle;
         row.track = live.track;
+        row.source = GuideSource::Spelunkr;
         const auto grid = contentKey(ui, layout);
         Surface a, b;
         paint(a, ui, layout, planFrame(ui, layout));
+        auto recorded = ch;
+        recorded.family = "rewind";
+        row.track = timelineRow(recorded, man, now, 0, refresh).track;
+        assert(row.track->rewind && !live.track->rewind);
+        assert(contentKey(ui, layout) != grid);
+        paint(b, ui, layout, planFrame(ui, layout));
+        assert(a.px != b.px); // REWIND fits next to even a three-digit dial
         row.track = timelineRow(ch, man, now, 0, refresh, false, nullptr, false, true).track;
         assert(contentKey(ui, layout) != grid);
         paint(b, ui, layout, planFrame(ui, layout));

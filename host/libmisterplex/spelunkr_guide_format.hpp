@@ -50,6 +50,7 @@ struct GuideCell {
 struct GuideTrack {
     int64_t originMs = 0, nowMs = 0, focusMs = 0, coverageEndMs = 0;
     bool playing = false;
+    bool rewind = false;
     int64_t breakStartMs = 0, breakEndMs = 0;
     std::vector<GuideCell> cells;
     std::string timeRange;

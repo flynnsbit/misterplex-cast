@@ -301,6 +301,7 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
                                          t.breakStartMs, t.breakEndMs};
                 h = fnvMix(h, times, sizeof times);
                 h = fnvMix(h, &t.playing, sizeof t.playing);
+                h = fnvMix(h, &t.rewind, sizeof t.rewind);
                 h = fnvMix(h, t.timeRange);
                 h = fnvMix(h, t.channelInfo);
                 h = fnvMix(h, t.programInfo);
@@ -2916,6 +2917,27 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
             const int top = evenUp(ry + g.rowTopPad, L.evenLines);
             const int bottom = evenUp(top + g.dialFont.height() + g.rowMidGap, L.evenLines);
             g.dialFont.draw(S, labelX, top, row.dial, channelSelected ? kGuideSelInk : kGuideGold, labelW);
+            if (row.track && row.track->rewind) {
+                // Spelunkr's cassette marks recordings made off-air. Keep
+                // the icon alone if the entire word won't fit beside the dial.
+                const int left = labelX + g.dialFont.width(row.dial) + g.innerPad;
+                const int right = labelX + labelW;
+                const int sx = std::max(1, g.chFont.colX(1)), sy = g.chFont.sy;
+                const int width = g.chFont.width("REWIND");
+                const bool word = right - left >= width + 13 * sx;
+                const int x = right - (word ? width + 13 * sx : 10 * sx);
+                const int y = evenUp(top + g.dialFont.height() - g.chFont.height(), L.evenLines);
+                const Rgba ink = channelSelected ? kGuideSelInk : Rgba{0xA8, 0xA8, 0xFF, 255};
+                if (x >= left) {
+                    const Rgba cut = channelSelected ? kGuideSelChBg : kGuideColHdrBg;
+                    S.fill({x, y, 10 * sx, 7 * sy}, ink, false);
+                    S.fill({x + sx, y, 8 * sx, sy}, cut, false);
+                    for (int reel : {2, 6})
+                        S.fill({x + reel * sx, y + 3 * sy, 2 * sx, 2 * sy}, cut, false);
+                    if (word)
+                        g.chFont.draw(S, right - width, y, "REWIND", ink, width);
+                }
+            }
             g.chFont.draw(S, labelX, bottom, g.chFont.fit(upper(row.channelName), labelW),
                           channelSelected ? kGuideSelInk : kGuideChanName, labelW);
 

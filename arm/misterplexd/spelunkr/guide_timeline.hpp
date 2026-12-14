@@ -149,6 +149,7 @@ inline owenb_osd::FormattedGuideRow timelineRow(const Channel& channel, const Ma
     using namespace owenb_osd;
     auto track = std::make_shared<GuideTrack>();
     track->playing = playing;
+    track->rewind = channel.family == "rewind";
     const auto focus = selected ? selected : now;
     const auto origin = guideOrigin(now, focus);
     auto guideText = [](std::string text) {
