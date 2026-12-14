@@ -271,12 +271,50 @@ inline void mixAmbientKey(uint64_t& h, const UiState& s) {
     h = fnvMix(h, art->ratingKey);
 }
 
+// The guide owns the entire overlay. Hidden playback clocks, captions and
+// station cards must not flip the framebuffer beneath an unchanged grid.
+inline bool guideField(const UiState& s) {
+    return s.spelunkrGuide.open && !s.menu.open && !s.overscan.open && s.error == ErrorScreen::None;
+}
+
 // What is drawn, at the precision it is drawn (seconds for the clocks): equal keys = equal pixels.
 inline uint64_t contentKey(const UiState& s, const Layout& L) {
     uint64_t h = 1469598103934665603ull;
     const int64_t geo[] = {L.W, L.H, L.bar.x, L.bar.y, L.bar.w, L.bar.h, L.safe.x, L.safe.y, L.safe.w,
                            L.safe.h, int64_t(L.par * 65536.0), L.evenLines, int64_t(L.mode)};
     h = fnvMix(h, geo, sizeof geo);
+    if (guideField(s)) {
+        h = fnvMix(h, "SpelunkrGuide");
+        h = fnvMix(h, &s.spelunkrGuide.cursor, sizeof s.spelunkrGuide.cursor);
+        h = fnvMix(h, &s.spelunkrGuide.viewStart, sizeof s.spelunkrGuide.viewStart);
+        h = fnvMix(h, s.spelunkrGuide.clockText);
+        for (const auto& r : s.spelunkrGuide.rows) {
+            h = fnvMix(h, r.text);
+            h = fnvMix(h, r.dial);
+            h = fnvMix(h, r.channelName);
+            h = fnvMix(h, r.nowTitle);
+            h = fnvMix(h, r.nextTitle);
+            if (r.track) {
+                const auto& t = *r.track;
+                const int64_t times[] = {t.originMs, t.nowMs, t.focusMs, t.coverageEndMs,
+                                         t.breakStartMs, t.breakEndMs};
+                h = fnvMix(h, times, sizeof times);
+                h = fnvMix(h, &t.playing, sizeof t.playing);
+                h = fnvMix(h, t.timeRange);
+                h = fnvMix(h, t.channelInfo);
+                for (const auto& cell : t.cells) {
+                    const int64_t edges[] = {cell.startMs, cell.endMs};
+                    h = fnvMix(h, edges, sizeof edges);
+                    h = fnvMix(h, cell.title);
+                }
+            }
+            const int32_t meta[2] = {r.remainingMin, r.progressPct};
+            h = fnvMix(h, meta, sizeof meta);
+            const uint8_t src = static_cast<uint8_t>(r.source);
+            h = fnvMix(h, &src, 1);
+        }
+        return h;
+    }
     const int64_t v[] = {int64_t(s.bar),
                          s.positionMs / 1000,
                          s.durationMs / 1000,
@@ -345,36 +383,6 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
                                  s.spelunkrBanner.progressPct, s.spelunkrBanner.tuning ? 1 : 0};
         h = fnvMix(h, meta, sizeof meta);
     }
-    if (s.spelunkrGuide.open) {
-        h = fnvMix(h, &s.spelunkrGuide.cursor, sizeof s.spelunkrGuide.cursor);
-        h = fnvMix(h, &s.spelunkrGuide.viewStart, sizeof s.spelunkrGuide.viewStart);
-        h = fnvMix(h, s.spelunkrGuide.clockText);
-        for (const auto& r : s.spelunkrGuide.rows) {
-            h = fnvMix(h, r.text);
-            h = fnvMix(h, r.dial);
-            h = fnvMix(h, r.channelName);
-            h = fnvMix(h, r.nowTitle);
-            h = fnvMix(h, r.nextTitle);
-            if (r.track) {
-                const auto& t = *r.track;
-                const int64_t times[] = {t.originMs, t.nowMs, t.focusMs, t.coverageEndMs,
-                                         t.breakStartMs, t.breakEndMs};
-                h = fnvMix(h, times, sizeof times);
-                h = fnvMix(h, &t.playing, sizeof t.playing);
-                h = fnvMix(h, t.timeRange);
-                h = fnvMix(h, t.channelInfo);
-                for (const auto& cell : t.cells) {
-                    const int64_t edges[] = {cell.startMs, cell.endMs};
-                    h = fnvMix(h, edges, sizeof edges);
-                    h = fnvMix(h, cell.title);
-                }
-            }
-            const int32_t meta[2] = {r.remainingMin, r.progressPct};
-            h = fnvMix(h, meta, sizeof meta);
-            const uint8_t src = static_cast<uint8_t>(r.source);
-            h = fnvMix(h, &src, 1);
-        }
-    }
     if (s.airplayAudio.active) {
         const int64_t apv[] = {int64_t(s.airplayAudio.active), int64_t(s.airplayAudio.paused),
                                int64_t(s.airplayAudio.fullArt), int64_t(s.airplayAudio.coverGen),
@@ -398,6 +406,8 @@ inline uint64_t screenKey(const UiState& s, const Layout& L) {
     uint64_t h = 1469598103934665603ull;
     const int64_t geo[] = {L.W, L.H, int64_t(L.mode)};
     h = fnvMix(h, geo, sizeof geo);
+    if (guideField(s))
+        return fnvMix(h, "SpelunkrGuide");
     const int64_t v[] = {int64_t(s.bar), int64_t(s.error), s.menu.open, s.menu.selected,
                          int64_t(s.toasts.size()), int64_t(s.menu.items.size()), int64_t(s.idle),
                          int64_t(s.pending), int64_t(s.spelunkr), int64_t(s.library.open),
@@ -1090,6 +1100,11 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.screen = L.canvas;
         return f;
     }
+    if (guideField(s)) {
+        f.idleField = true;
+        f.spelunkrGuide = L.safe;
+        return f;
+    }
     // PLAY-PENDING: full-field chevron, no status card, no BUFFERING bar. IDLE (pending
     // false) still falls through and lays out the B2 card. buffering alone is not this path.
     if (s.pending || (s.spelunkr && s.idle && !s.menu.open && !s.library.open)) {
@@ -1097,10 +1112,7 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
 #ifndef MUT_PENDING_KEEPS_CARD
         f.card = {};
 #endif
-        if (s.spelunkrGuide.open) {
-            f.idleField = true;
-            f.spelunkrGuide = L.safe;
-        } else if (s.spelunkrBanner.on) {
+        if (s.spelunkrBanner.on) {
             const int bfh = spelunkrBannerFont(f.font, L.evenLines).height();
             f.spelunkrBanner = spelunkrBannerRect(L, p, bfh);
             // GH#410: after first picture, static is off. Banner-only; no landing field.
@@ -1247,17 +1259,14 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.menu = {L.safe.x + (L.safe.w - w) / 2, top, w, h};
     }
     placeMarker(f, s, L);
-    if (s.spelunkrGuide.open && !s.menu.open) {
-        f.spelunkrGuide = L.safe;
-        f.idleField = true;
-    } else if (s.spelunkrBanner.on && !s.menu.open) {
+    if (s.spelunkrBanner.on && !s.menu.open) {
         const int fh = spelunkrBannerFont(f.font, L.evenLines).height();
         f.spelunkrBanner = spelunkrBannerRect(L, f.pad, fh);
     }
 #ifndef MUT_ADBREAK_NO_CARD
     if ((s.adBreak || !s.stationText.empty()) && s.error == ErrorScreen::None) {
         // N14/N15: the stand-by card is the whole field; the play bar, captions, markers and the idle card sit
-        // out. Menu, library and the Spelunkr guide stay (FPGA Bug nit on 5f9571b4): they draw over the card.
+        // out. Menu and library draw over the card. The guide owns its own field above.
         f.idleField = true;
         f.bar = {};
         f.reserve = {};
@@ -3297,8 +3306,13 @@ inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f)
     S.reset(L.W, std::max(0, first), last < 0 ? 0 : last - first + 1, L.evenLines);
     if (last < 0)
         return;
+    if (!f.spelunkrGuide.empty()) {
+        S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
+        paintSpelunkrGuide(S, s, L);
+        return;
+    }
     if (f.idleField && !s.stationText.empty() && !s.overscan.open) {
-        // The guide and Program menu are composited over this field below.
+        // The Program menu is composited over this field below.
         if (!s.stationVideo)
             S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
         Font font = f.font;
@@ -3340,12 +3354,9 @@ inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f)
             }
         }
     } else if (f.idleField && s.adBreak && !s.overscan.open) {
-        paintAdBreakCard(S, L);   // the field; menu / library / guide are painted over it below
+        paintAdBreakCard(S, L);   // the field; menu / library are painted over it below
     } else if (f.idleField && s.airplayAudio.active && !s.overscan.open && s.error == ErrorScreen::None) {
         paintAirplayNowPlaying(S, s, L);   // full-screen AirPlay Now Playing; menu / library / toasts paint over it
-    } else if (f.idleField && !f.spelunkrGuide.empty()) {
-        // Fast solid-black border behind the opaque Live TV guide (skip hidden idle/chevron paint).
-        S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
     } else if (f.idleField) {
 #ifdef MUT_F3_IDLE_BG_NOT_BLACK
         if (f.lib.empty())
@@ -3417,9 +3428,7 @@ inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f)
     }
     if (!f.menu.empty())
         paintMenu(S, s, f);
-    if (!f.spelunkrGuide.empty()) {
-        paintSpelunkrGuide(S, s, L);
-    } else if (!f.spelunkrBanner.empty() && s.spelunkrBanner.on) {
+    if (!f.spelunkrBanner.empty() && s.spelunkrBanner.on) {
         paintSpelunkrBanner(S, s, L, f);
     }
 }

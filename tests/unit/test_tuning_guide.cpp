@@ -87,6 +87,42 @@ int main() {
         assert(!planFrame(state, layoutFor(r)).spelunkrGuide.empty());
     };
     check();
+    // Only visible guide changes should cause another fullscreen upload.
+    for (int height : {240, 480, 720}) {
+        Raster raster;
+        raster.w = height == 720 ? 1280 : 720;
+        raster.h = height;
+        raster.interlaced = height == 480;
+        const auto layout = layoutFor(raster);
+        auto state = ui.snapshot().resolve(1000);
+        auto render = [&] {
+            Surface canvas;
+            paint(canvas, state, layout, planFrame(state, layout));
+            assert(canvas.h == height);
+            for (size_t i = 3; i < canvas.px.size(); i += 4)
+                assert(canvas.px[i] == 255);
+            return canvas.px;
+        };
+        const auto pixels = render();
+        const auto key = contentKey(state, layout);
+        const auto screen = screenKey(state, layout);
+        state.pending = state.idle = false;
+        state.positionMs = 32000;
+        state.bufferedMs = 40000;
+        state.caption1 = "Hidden caption";
+        assert(contentKey(state, layout) == key && render() == pixels);
+        state.stationText = "Station break";
+        state.stationVideo = true;
+        assert(screenKey(state, layout) == screen);
+        assert(contentKey(state, layout) == key && render() == pixels);
+        state.spelunkrGuide.clockText = "10:12";
+        assert(contentKey(state, layout) != key && render() != pixels);
+        state.spelunkrGuide.clockText = "10:11";
+        state.spelunkrGuide.cursor--;
+        assert(contentKey(state, layout) != key);
+        state.spelunkrGuide.open = false;
+        assert(screenKey(state, layout) != screen && contentKey(state, layout) != key);
+    }
     ui.showSpelunkrLanding();
     check();
     ui.showSpelunkrLanding();
