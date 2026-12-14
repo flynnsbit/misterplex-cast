@@ -495,6 +495,8 @@ inline NowPlaying nextAfterFirstPictureTimeout(const Channel& ch, const Manifest
                                                const std::string& endedId = {},
                                                const std::string& endedFile = {},
                                                const std::string& endedUrl = {}) {
+    if (!man.dayPath.empty())
+        return nextAfterEof(ch, man, nowPlayingOrFirst(ch, man, nowMs), failedItemIndex, nowMs);
     // Visit at most one manifest's worth of failed pictures, then show an error.
     const int idx = effectiveEndedItemIndex(man, failedItemIndex, endedId, endedFile, endedUrl);
     if (idx < 0 || idx >= static_cast<int>(man.items.size()) ||
@@ -550,7 +552,8 @@ inline NowPlaying nextAfterFailedItem(const Channel& ch, const Manifest& man, in
 // or the budget is spent: the caller lands on the clean error.
 inline constexpr unsigned kChannelSkipMax = 3;
 inline bool channelHasNoNextItem(const Manifest& man, unsigned failedSkips) {
-    return man.items.size() <= 1 || failedSkips >= man.items.size();
+    // A timetable owns its next boundary, including a day with one long show.
+    return man.dayPath.empty() && (man.items.size() <= 1 || failedSkips >= man.items.size());
 }
 inline PlayRequest advanceAfterFailedItem(Session& session, uint64_t generation, int failedItemIndex,
                                           unsigned failedSkips) {

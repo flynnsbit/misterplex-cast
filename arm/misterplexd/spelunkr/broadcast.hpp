@@ -415,6 +415,7 @@ struct Channel {
     std::string section;  // "Spelunkr" or "Back When"
     std::string kind;     // ia/weather/pluto/board or empty for spelunkr.tv
     std::vector<VersionPtr> versions;
+    std::string description;
 };
 
 struct Lineup {
@@ -425,7 +426,30 @@ struct Lineup {
     std::vector<Channel> channels;
 };
 
+struct StationCue {
+    std::string url;
+    int64_t fromMs, toMs, trackOffsetMs, fadeInMs, fadeOutMs;
+    double level;
+    std::string credit;
+};
+
+struct StationClip {
+    std::string id, file;
+    int64_t fromMs = 0, toMs = 0, fileEndMs = 0, hideTextUntilMs = 0;
+    bool visibleAt(int64_t ms) const { return !id.empty() && fromMs <= ms && ms < toMs; }
+    int64_t fileStartMs() const { return fileEndMs - (toMs - fromMs); }
+};
+
+struct StationSlide {
+    int64_t startMs, endMs;  // relative to the start of this break
+    std::string text;
+};
+
 struct Item {
+    StationClip clip;
+    std::vector<StationSlide> slides;
+    std::vector<StationCue> music;
+    bool commercial = false;  // playable Spelunkr slice, unlike a Back When ad
     std::string id;    // Archive identifier
     std::string file;  // filename inside the item
     int64_t moov = 0;
@@ -470,6 +494,7 @@ inline bool parseChannel(const airplay::Json& j, Channel& o) {
         return false;
     o.id = jsonStr(j.get("id"));
     o.name = jsonStr(j.get("name"));
+    o.description = jsonStr(j.get("description"));
     o.dial = static_cast<int>(jsonInt(j.get("dial")));
     o.color = jsonStr(j.get("color"));
     o.family = jsonStr(j.get("family"));

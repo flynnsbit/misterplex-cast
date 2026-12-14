@@ -4,6 +4,7 @@
 #include "spelunkr/broadcast.hpp"
 #include "spelunkr/pluto_live.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -93,8 +94,60 @@ struct NowPlaying {
     int64_t offsetMs = 0;
     int64_t fileBaseMs = 0;
     int64_t seekMs() const { return fileBaseMs + offsetMs; }
+    // Re-evaluate against the published row, never the previous seek target.
+    int64_t scheduledSeekAt(int64_t nowMs) const {
+        if (!timetable || card || nowMs < startMs || nowMs >= endMs)
+            return -1;
+        return fileBaseMs + (nowMs - startMs);
+    }
     bool timetable = false;
     bool card = false;
+    bool commercial = false;
+    bool unavailable = false;
+    // A failed scheduled recording cannot borrow time from a future row.
+    // Keep the original end time so the normal row timer resumes playback.
+    void holdUntilBoundary(const std::string& reason) {
+        card = unavailable = true;
+        clip = {};
+        slides.clear();
+        music.clear();
+        title = commercial ? "Commercial unavailable" : "Program unavailable";
+        if (!reason.empty())
+            title += " - " + reason;
+    }
+    StationClip clip;
+    std::vector<StationSlide> slides;
+    std::vector<StationCue> music;
+    std::string cardText(int64_t nowMs) const {
+        if (!card || nowMs < startMs || nowMs >= endMs)
+            return {};
+        if (unavailable) {
+            const auto seconds = (endMs - nowMs + 999) / 1000;
+            return title + ". Next segment in " + std::to_string(seconds / 60) + ":" +
+                   (seconds % 60 < 10 ? "0" : "") + std::to_string(seconds % 60);
+        }
+        const auto elapsed = nowMs - startMs;
+        for (const auto& slide : slides)
+            if (slide.startMs <= elapsed && elapsed < slide.endMs)
+                return slide.text;
+        // Keep the black field up between slides and during the final fade.
+        return slides.empty() ? title : " ";
+    }
+    std::string cardCaption(int64_t nowMs, bool video) const {
+        const auto text = cardText(nowMs);
+        if (!text.empty() && video && nowMs - startMs < clip.hideTextUntilMs)
+            return " ";
+        return text;
+    }
+    std::string cardCredit(int64_t nowMs) const {
+        if (!card || nowMs < startMs || nowMs >= endMs)
+            return {};
+        const auto elapsed = nowMs - startMs;
+        for (const auto& cue : music)
+            if (cue.fromMs <= elapsed && elapsed < cue.toMs)
+                return cue.credit;
+        return {};
+    }
     int64_t remainingMs = 0;
     int64_t durationMs = 0;
     int64_t moov = 0;
@@ -105,6 +158,35 @@ struct NowPlaying {
     bool unsupported = false;
     std::string unsupportedReason;
 };
+
+// Resolve website [channel name] or [channel-id] tokens once per card.
+// The overlay uses [CH number|name] to keep the dial and name together.
+inline std::string stationChannelTags(std::string text, const Lineup& lineup) {
+    auto lower = [](std::string s) {
+        for (char& c : s)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    size_t pos = 0;
+    while ((pos = text.find('[', pos)) != std::string::npos) {
+        const auto end = text.find(']', pos + 1);
+        if (end == std::string::npos)
+            break;
+        const auto key = lower(text.substr(pos + 1, end - pos - 1));
+        pos = end + 1;
+        if (key.empty())
+            continue;
+        for (const auto& channel : lineup.channels) {
+            if (channel.dial <= 0 || (key != channel.id && key != lower(channel.name)))
+                continue;
+            const auto prefix = "CH " + std::to_string(channel.dial) + "|";
+            text.replace(end - key.size(), key.size(), prefix + key);
+            pos += prefix.size();
+            break;
+        }
+    }
+    return text;
+}
 
 inline bool manifestIsAbsolute(const Manifest& man) {
     if (man.absoluteClock)
@@ -142,6 +224,10 @@ inline void fillNowPlayingFromItem(NowPlaying& np, const Channel& ch, const Item
     np.ok = true;
     np.timetable = it.rowLengthMs > 0;
     np.card = np.timetable && !it.playable;
+    np.commercial = it.commercial;
+    np.clip = it.clip;
+    np.slides = it.slides;
+    np.music = it.music;
     np.fileBaseMs = it.fileBaseMs;
     np.channelId = ch.id;
     np.channelName = ch.name;
@@ -267,6 +353,18 @@ inline NowPlaying nowPlayingOrFirst(const Channel& ch, const Manifest& man, int6
     return np;
 }
 
+// Only look ahead inside the published day. A gap or day rollover must
+// never fall back to the first video or a calculated schedule.
+inline constexpr int64_t kRowLookaheadMs = 30000;
+inline NowPlaying upcomingRow(const Channel& ch, const Manifest& man, int64_t end, int64_t now) {
+    if (man.dayPath.empty() || now >= end || end - now > kRowLookaheadMs)
+        return {};
+    auto next = nowPlayingOrFirst(ch, man, end);
+    if (!next.timetable || next.startMs != end)
+        return {};
+    return next;
+}
+
 // Production + host tests: stamp what we actually open (live remux pipe never inherits schedule ms).
 inline int64_t stampedPlayOffsetMs(const NowPlaying& np) {
     if (np.firstItemFallback)
@@ -319,13 +417,8 @@ inline NowPlaying playItemAtIndex(const Channel& ch, const Manifest& man, int it
         return np;
     const Item& it = man.items[static_cast<size_t>(itemIndex)];
     if (!man.dayPath.empty()) {
-        if (!it.playable)
-            return {};
-        const auto live = nowPlayingOrFirst(ch, man, nowMs);
-        if (live.ok && live.itemIndex == itemIndex)
-            return live;
-        fillNowPlayingFromItem(np, ch, it, itemIndex, nowMs, 0, it.rowLengthMs);
-        return np;
+        // A stale cached landing must follow the live row as well.
+        return nowPlayingOrFirst(ch, man, nowMs);
     }
     const int64_t durationMs = manifestIsAbsolute(man) ? itemDurationMs(it)
                                                        : static_cast<int64_t>(it.durationSec) * 1000;
@@ -405,8 +498,11 @@ inline NowPlaying nextAfterEof(const Channel& ch, const Manifest& man, NowPlayin
                               const std::string& endedFile = {}, const std::string& endedUrl = {}) {
     if (!live.ok)
         return {};
-    if (live.timetable && live.itemIndex != endedItemIndex)
+    if (live.timetable) {
+        if (live.itemIndex == endedItemIndex && !live.card)
+            live.holdUntilBoundary("");
         return live;
+    }
     NowPlaying from = live;
     const int ended = effectiveEndedItemIndex(man, endedItemIndex, endedId, endedFile, endedUrl);
     if (ended >= 0) {
