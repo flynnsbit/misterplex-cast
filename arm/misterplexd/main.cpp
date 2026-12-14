@@ -2809,9 +2809,16 @@ int main(int argc, char** argv) {
             };
             std::atomic<int64_t> zapWindowStartMs{zapSteadyNowMs()};
             std::atomic<int> zapWindowRestarts{0};
-            const auto restartZapWindow = [&] {
-                if (!misterplex::spelunkr::mayRestartZapWindow(zapWindowRestarts.load()))
+            int64_t previousHeaderBytes = 0;
+            const auto restartZapWindow = [&](bool inPlace = false) {
+                const int restarts = zapWindowRestarts.load();
+                const auto bytes = inPlace ? misterplex::spelunkr::lastHeaderFetchProgressBytes().load() : 0;
+                const bool large = inPlace && np0.timetable && np0.moov > misterplex::spelunkr::kMaxHeaderCacheBytes &&
+                                   np0.moov <= misterplex::spelunkr::kMaxPartialHeaderBytes;
+                if (!misterplex::spelunkr::mayRestartZapWindow(restarts) &&
+                    !(large && misterplex::spelunkr::largeHeaderExtension(restarts, np0.moov, previousHeaderBytes, bytes)))
                     return false;
+                previousHeaderBytes = bytes;
                 zapWindowRestarts.fetch_add(1);
                 zapWindowStartMs.store(zapSteadyNowMs());
                 return true;
@@ -2908,7 +2915,7 @@ int main(int argc, char** argv) {
                                  std::memory_order_acquire) > 0 ||
                              (plutoLiveHlsBudget.load(std::memory_order_relaxed) &&
                               misterplex::spelunkr::consumeLiveRemuxSkipGopProgress())) &&
-                            restartZapWindow()) {
+                            restartZapWindow(true)) {
                             zapRestartExtraMs->fetch_add(zapBudgetMs, std::memory_order_relaxed);
                             std::fprintf(stderr,
                                          "misterplexd: spelunkr: warm in-place window restart item=%d gen=%llu "
@@ -2967,7 +2974,7 @@ int main(int argc, char** argv) {
                      misterplex::spelunkr::consumeLiveRemuxSkipGopProgress());
                 if (!hasProgress)
                     return false;
-                if (!restartZapWindow())
+                if (!restartZapWindow(true))
                     return false;
                 const int64_t extendZapMs = misterplex::spelunkr::spelunkrZapBudgetMsForPlay(
                     plutoLiveHlsBudget.load(std::memory_order_relaxed));
@@ -3266,7 +3273,11 @@ int main(int argc, char** argv) {
                     misterplex::spelunkr::ArchiveCacheEntry te;
                     if (archiveCache.lookup(np.archiveId, np.file, te) && te.tuneTimeout) {
                         const bool warm = !te.url.empty() && headerCacheWarm(te.url, te.size, te.etag);
-                        if (warm) {
+                        // A partial on SD can resume even when the header is too big
+                        // for a complete cache entry. A viewer may also retry a cold
+                        // timetable row without restarting the daemon.
+                        if (warm || (np0.timetable && (req.viewerTune ||
+                            (!te.url.empty() && headerCachePartialWarm(te.url, te.size, te.etag))))) {
                             archiveCache.clearTuneTimeout(np.archiveId, np.file);
                         } else if (takeSkip(skipDead(np), "prefetch timeout")) {
                             continue;
@@ -3413,6 +3424,7 @@ int main(int argc, char** argv) {
             // browse-lane #663 follow-up: likewise reset this attempt's progress signal and deadline
             // extension -- a prior attempt's in-place restarts must not leak into this one.
             misterplex::spelunkr::clearLiveRemuxSkipGopProgress();
+            previousHeaderBytes = 0;
             misterplex::spelunkr::clearHeaderFetchProgress();
             zapRestartExtraMs->store(0, std::memory_order_relaxed);
             prefetchInFlight = true;

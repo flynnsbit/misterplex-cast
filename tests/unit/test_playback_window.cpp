@@ -1,9 +1,21 @@
 #include "spelunkr/playback_window.hpp"
+#include "spelunkr/prefetch_timeout.hpp"
 #include <cassert>
 #include <vector>
 
 using misterplex::spelunkr::PlaybackWindow;
 int main() {
+    // Adult Swim Block (May 2004), dial 54. A cold open timed out
+    // after 17.6 MB of a 25.9 MB index despite sustained progress.
+    using misterplex::spelunkr::largeHeaderExtension;
+    constexpr int64_t moov = 25894412;
+    assert(largeHeaderExtension(2, moov, 11000000, 17577987));
+    assert(largeHeaderExtension(3, moov, 17577987, 24200000));
+    assert(!largeHeaderExtension(4, moov, 24200000, moov));
+    assert(!largeHeaderExtension(2, moov, 17577987, 17577987));
+    assert(!largeHeaderExtension(2, moov, 17577987, 17577988));
+    assert(!largeHeaderExtension(2, moov, 0, 17577987));
+    assert(!largeHeaderExtension(2, moov, moov, moov + 1024));
     PlaybackWindow w;
     const int64_t base = 610000000;
     const int64_t cap = PlaybackWindow::capacity;

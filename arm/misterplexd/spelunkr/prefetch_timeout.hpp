@@ -180,6 +180,18 @@ inline int64_t spelunkrPrefetchBudgetMs(bool plutoLiveHlsItem, int64_t zapWindow
 // The per-attempt constants above are unchanged.
 inline constexpr int kSpelunkrMaxZapWindowRestarts = 2;
 
+// Large scheduled MP4s can take longer than the ordinary three windows
+// just to read the index. Allow up to two more windows when the latest
+// window transferred enough bytes to finish at that rate. Never extend a
+// stalled read, a different attempt, or an ordinary skip/retry this way.
+inline bool largeHeaderExtension(int restarts, int64_t moov, int64_t previous, int64_t received) {
+    const int left = kSpelunkrMaxZapWindowRestarts + 2 - restarts;
+    if (restarts < kSpelunkrMaxZapWindowRestarts || left <= 0 || previous <= 0 ||
+        previous >= moov || received <= previous)
+        return false;
+    return received >= moov || (moov - received - 1) / left < received - previous;
+}
+
 inline bool mayRestartZapWindow(int restartsSoFar) {
     return restartsSoFar >= 0 && restartsSoFar < kSpelunkrMaxZapWindowRestarts;
 }
