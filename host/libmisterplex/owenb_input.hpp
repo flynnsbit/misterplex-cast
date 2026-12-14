@@ -31,7 +31,12 @@ inline const char* obNavName(ObNav n) {
 }
 
 // PS/2 set-2 make codes (ext = the E0 prefix) -> a navigation, or false.
-inline bool obNavForKey(unsigned code, bool ext, ObNav& n) {
+inline bool obNavForKey(unsigned code, bool ext, ObNav& n, bool liveTv = false) {
+    // Remote Menu (E0 2F) and D mirror Y only in Live TV.
+    if (liveTv && ((ext && code == 0x2F) || (!ext && code == 0x23))) {
+        n = ObNav::Aux;
+        return true;
+    }
     struct K {
         unsigned code;
         bool ext;
@@ -134,6 +139,7 @@ public:
         if (!started_) {   // events before we began are not ours; a button already held is not a press
             started_ = true;
             count_ = uint32_t(H264RING_IN(&in, EV_COUNT));
+            mouseButtons_ = unsigned(H264RING_IN(&in, MOUSE_BTN));
             pads_ = pads;
             return out;
         }
@@ -142,11 +148,12 @@ public:
         const unsigned n = h264ring_input_events(&in, &count_, ev, H264RING_IN_Q_LEN, &lost);
         if (lost) {   // h264ring.h:405-407: treat every key and button as unknown
             st_.lost += lost;
+            mouseButtons_ = unsigned(H264RING_IN(&in, MOUSE_BTN));
             pads_ = pads;
             pending_.clear();
         }
         for (unsigned i = 0; i < n; ++i)
-            event(ev[i], pads, out);
+            event(ev[i], pads, out, !lost && liveTv_ && guideOpen_);
         if (osd_) {
             pads_ = pads;
 #ifndef MUT_INPUT_ACT_IN_OSD
@@ -161,6 +168,10 @@ public:
     }
     // The input thread sets this from the play and the library page before each feed.
     // Keyboard P is Aux only while it is true and IDLE_MENU_KEY is on.
+    void setLiveTv(bool live, bool guideOpen = false) {
+        liveTv_ = live;
+        guideOpen_ = guideOpen;
+    }
     void setReadyIdle(bool idle) { readyIdle_ = idle; }
     void setTextKeyHandler(std::function<bool(unsigned, bool)> handler) {
         textKeyHandler_ = std::move(handler);
@@ -169,7 +180,7 @@ public:
     const ObInputStats& stats() const { return st_; }
 
 private:
-    void event(uint16_t e, uint32_t pads, std::vector<ObNav>& out) {
+    void event(uint16_t e, uint32_t pads, std::vector<ObNav>& out, bool pageClicks) {
         ++st_.events;
         const unsigned type = H264RING_EV_TYPE(e);
         if (type == H264RING_EV_KEY) {
@@ -178,7 +189,7 @@ private:
             const bool ext = H264RING_EV_EXT(e) != 0;
             if (H264RING_EV_PRESSED(e) && !osd_ && textKeyHandler_ && textKeyHandler_(code, ext))
                 return;
-            const bool known = obNavForKey(code, ext, nv) || obIdleMenuKey(code, ext, nv, readyIdle_);
+            const bool known = obNavForKey(code, ext, nv, liveTv_) || obIdleMenuKey(code, ext, nv, readyIdle_);
             if (H264RING_EV_PRESSED(e) && !known) {
                 ++st_.unmappedKeys;
                 st_.lastUnmappedKey = int(code | (ext ? 0x100u : 0u));
@@ -211,7 +222,17 @@ private:
                 pending_.push_back(nv);   // "take it while the OSD is open, act on it after the close"
             else
                 out.push_back(nv);
-        }   // mouse buttons: not used
+        } else if (type == H264RING_EV_MOUSE_BTN) {
+            // Each event holds the complete button mask. Track it even when
+            // the guide is closed so a held click cannot become a new press.
+            const unsigned buttons = H264RING_EV_CODE(e);
+            const unsigned pressed = buttons & ~mouseButtons_;
+            mouseButtons_ = buttons;
+            if (pageClicks && !osd_) {
+                if (pressed & 1u) out.push_back(ObNav::PageUp);
+                if (pressed & 2u) out.push_back(ObNav::PageDown);
+            }
+        }
     }
     void padEdges(uint32_t pads, int64_t nowMs, std::vector<ObNav>& out) {
         for (const ObPadMap& m : obPadMap()) {
@@ -237,7 +258,9 @@ private:
             ++i;
         return i;
     }
-    bool started_ = false, osd_ = false, readyIdle_ = false;
+    bool started_ = false, osd_ = false, readyIdle_ = false, liveTv_ = false;
+    bool guideOpen_ = false;
+    unsigned mouseButtons_ = 0;
     uint32_t count_ = 0, pads_ = 0;
     int64_t nextRepeat_[16] = {};
     std::vector<ObNav> pending_;

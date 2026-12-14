@@ -7090,6 +7090,7 @@ void MediaPlayer::obInputLoop() {
             std::lock_guard<std::mutex> lk(libraryMu_);
             libraryVisible = library_.visible;
         }
+        dec.setLiveTv(spelunkrTv_.load(), spelunkrGuideOpen_.load());
         dec.setReadyIdle(owenb::obReadyIdleForMenuKey(ob->active(), libraryVisible));
         dec.setTextKeyHandler([this](unsigned code, bool extended) {
             if (!plexUi_ || !plexUi_->usingShell() || !plexUi_->shellSearchOpen())
