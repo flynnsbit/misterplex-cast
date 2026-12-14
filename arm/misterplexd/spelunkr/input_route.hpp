@@ -9,6 +9,22 @@
 namespace misterplex {
 namespace spelunkr {
 
+// The landing screen can accept input before the lineup fetch completes.
+// Coalesce repeated open requests, never replay navigation or a tune.
+inline bool startupGuideRequested(bool requested, PlaybackCommand c) {
+    switch (c) {
+    case PlaybackCommand::GuideToggle:
+    case PlaybackCommand::Browse:
+    case PlaybackCommand::PlayPause:
+        return true;
+    case PlaybackCommand::GuideClose:
+    case PlaybackCommand::Stop:
+        return false;
+    default:
+        return requested;
+    }
+}
+
 inline bool spelunkrTvForwardsToFrontend(PlaybackCommand c, bool guideOpen) {
 #ifdef MUT_SPELUNKR_TV_FWD_PAGE_OFF
     (void)guideOpen;

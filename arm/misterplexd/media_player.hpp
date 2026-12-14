@@ -467,9 +467,13 @@ public:
     bool spelunkrDeferResume() const { return spelunkrDeferResume_.load(std::memory_order_acquire); }
     void showSpelunkrLanding();
     void setSpelunkrGuideOpen(bool on) { spelunkrGuideOpen_.store(on); }
-    void setSpelunkrCmd(std::function<void(PlaybackCommand)> f) {
+    // Hand off an early guide request atomically with installing the handler.
+    bool setSpelunkrCmd(std::function<void(PlaybackCommand)> f) {
         std::lock_guard<std::mutex> lock(spelunkrCmdMu_);
+        const bool open = f && startupGuide_;
+        startupGuide_ = false;
         spelunkrCmd_ = std::move(f);
+        return open;
     }
     void handlePlaybackInput(PlaybackCommand command) { dispatchPlaybackInput(command); }
     // OSD on the loaded owenb overlay (withObUi is private). Uses the overlay
@@ -1040,6 +1044,7 @@ private:
     std::atomic<int> spelunkrOsdAspect_{-1};  // -1 off, 1=4:3, 2=16:9
     std::atomic<bool> spelunkrGuideOpen_{false};
     std::mutex spelunkrCmdMu_;
+    bool startupGuide_ = false;  // under spelunkrCmdMu_
     std::function<void(PlaybackCommand)> spelunkrCmd_;
     bool spelunkrBannerPending_ = false;   // under obMu_; flush when ob_ is created
     std::string spelunkrBannerDial_;

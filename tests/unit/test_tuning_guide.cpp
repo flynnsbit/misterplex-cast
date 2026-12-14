@@ -46,6 +46,18 @@ int main() {
         assert(obRoute(ObNav::Back, s).cmd == PlaybackCommand::GuideClose);
     }
 
+    // The landing prompt may precede the lineup and its input handler.
+    for (auto open : {PlaybackCommand::GuideToggle, PlaybackCommand::Browse, PlaybackCommand::PlayPause}) {
+        assert(spelunkr::startupGuideRequested(false, open));
+        assert(spelunkr::startupGuideRequested(true, open));
+    }
+    for (auto cancel : {PlaybackCommand::GuideClose, PlaybackCommand::Stop})
+        assert(!spelunkr::startupGuideRequested(true, cancel));
+    for (auto other : {PlaybackCommand::ChannelUp, PlaybackCommand::GuideTune, PlaybackCommand::Info}) {
+        assert(!spelunkr::startupGuideRequested(false, other));
+        assert(spelunkr::startupGuideRequested(true, other));
+    }
+
     // Input may arrive before the main loop sees the first core-open edge.
     spelunkr::Session session;
     spelunkr::Lineup channels;

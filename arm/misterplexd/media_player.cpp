@@ -2158,13 +2158,13 @@ void MediaPlayer::dispatchPlaybackInput(PlaybackCommand command) {
     log(std::string("media: input cmd=") + std::to_string(static_cast<int>(command)));
     if (spelunkrTv_.load() &&
         misterplex::spelunkr::spelunkrTvForwardsToFrontend(command, spelunkrGuideOpen_.load())) {
-      // Swallow even before setSpelunkrCmd (lineup GET). Idle Down/Browse must
-      // not open Plex. The overlay's deliberate Stop exits TV through its
-      // frontend. SkipBack to 0 looks like CH 8 stuck (GH#411).
+      // Keep Live TV input out of Plex even while the lineup is loading.
       std::function<void(PlaybackCommand)> spelunkrCmd;
       {
         std::lock_guard<std::mutex> lock(spelunkrCmdMu_);
         spelunkrCmd = spelunkrCmd_;
+        if (!spelunkrCmd)
+            startupGuide_ = spelunkr::startupGuideRequested(startupGuide_, command);
       }
       if (command == PlaybackCommand::Browse)
         command = PlaybackCommand::GuideToggle;

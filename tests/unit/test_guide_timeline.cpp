@@ -28,6 +28,10 @@ int main() {
     add(120, 30, "Outside");
     const auto now = base + 5 * minute;
     int64_t refresh = now + 15 * minute;
+    // A row is visible before its schedule arrives, then fills in place.
+    const auto loading = timelineRow(ch, Manifest{}, now, 0, refresh);
+    assert(loading.dial == "302" && loading.channelName == ch.name);
+    assert(loading.nowTitle == "Loading..." && loading.track->cells.empty());
     auto live = timelineRow(ch, man, now, 0, refresh);
     assert(refresh == base + 10 * minute);
     assert(live.nowTitle == "First" && live.nextTitle == "Second");

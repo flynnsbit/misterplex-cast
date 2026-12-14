@@ -3780,7 +3780,7 @@ int main(int argc, char** argv) {
             tvSess->selectIndex(idx);
             tvSess->guideOpen = false;
             player.setSpelunkrTv(true);
-            player.setSpelunkrCmd([&](misterplex::PlaybackCommand c) {
+            auto handleTvCommand = [&](misterplex::PlaybackCommand c) {
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
                 if (tvStopping || !tvSess)
                     return;
@@ -3946,8 +3946,15 @@ int main(int argc, char** argv) {
                 r.viewerTune = true;
                 playQ.post(std::move(r));
                 tvHadCoreOpenOnce = true;  // browse-lane N-3 zap
-            });
-            publishGuide();
+            };
+            {
+                // Serialize the initial guide state with input arriving just
+                // after the handler is installed (including a cancelling Back).
+                std::lock_guard<std::recursive_mutex> lock(tvMu);
+                if (player.setSpelunkrCmd(std::move(handleTvCommand)))
+                    tvSess->toggleGuide(player.spelunkrGuidePageRows());
+                publishGuide();
+            }
             guideThr = std::thread([&] {
                 auto cancelled = [&] {
                     std::lock_guard<std::recursive_mutex> lock(tvMu);
