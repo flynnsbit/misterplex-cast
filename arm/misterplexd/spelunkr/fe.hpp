@@ -162,7 +162,7 @@ public:
     TvState tv;
     bool guideOpen = false;
     int guideCursor = -1;  // GH#411: unset, matching tv.index(); pad must not wrap onto slot 0/CH 8
-    int guideViewStart = 0;  // first visible row index; Left/Right page by kSpelunkrGuidePageRows
+    int guideViewStart = 0;  // first visible row index, paged by the shoulder buttons
     // N16: consecutive "this channel has no next item" skips onto a neighbour channel. Reset by any user zap /
     // guide tune and by a held picture (main loop).
     unsigned channelFailSkips = 0;

@@ -6824,6 +6824,7 @@ void MediaPlayer::setSpelunkrGuideOverlay(bool open, int cursor, int viewStart,
         r.source = g.source;
         r.dial = std::move(g.dial);
         r.channelName = std::move(g.channelName);
+        r.track = std::move(g.track);
         r.nowTitle = std::move(g.nowTitle);
         r.nextTitle = std::move(g.nextTitle);
         r.remainingMin = g.remainingMin;
@@ -6838,10 +6839,10 @@ void MediaPlayer::setSpelunkrGuideOverlay(bool open, int cursor, int viewStart,
 
 int MediaPlayer::spelunkrGuidePageRows() const {
     int rows = 0;
-#ifdef MISTERPLEX_OWENB_RING
+#if defined(MPX_HAVE_OWENB_RING) && defined(MPX_HAVE_LIBAV)
     std::shared_ptr<owenb::OwenbPlayer> ob;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::mutex> lock(obMu_);
         ob = ob_;
     }
     if (ob)
@@ -7961,8 +7962,7 @@ bool MediaPlayer::playOwenbRoute(const std::string& urlOrPath, int64_t startOffs
             const int64_t bannerGone = m.bannerGoneMs;
             const bool hadPicture = m.hadPicture;
             auto toasts = std::move(m.toasts);
-            m = owenb_osd::UiModel{};
-            m.spelunkr = spelunkrTv_.load();
+            m.resetForPlayback(spelunkrTv_.load());
             m.toasts = std::move(toasts);
             // GH#648: a late reset after first picture must not drop the sticky
             // bit and let Open the Guide show the landing when the banner expires.

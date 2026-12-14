@@ -2352,7 +2352,9 @@ int main(int argc, char** argv) {
         lastVideo = video;
         player.showStationCard(credit, text, video);
     };
-    misterplex::spelunkr::DayPaths dayPaths;
+    misterplex::spelunkr::DayPaths dayPaths, tomorrowPaths;
+    std::unordered_map<std::string, misterplex::spelunkr::GuideDay> guideDays;
+    std::unordered_map<std::string, int64_t> guideRetryMs;
     std::string indexDay, attemptedDay;
     int64_t refreshIndexMs = 0;
     auto fetchBroadcast = [](const std::string& rel, std::string& body, int& status,
@@ -2389,9 +2391,9 @@ int main(int argc, char** argv) {
             std::string body;
             int status = 0;
             if (refresh) {
-                DayPaths paths;
+                DayPaths paths, tomorrow;
                 const bool ok = fetchBroadcast("timetable.json", body, status, cancelled) &&
-                                parseDayPaths(body, day, paths);
+                                parseDayPaths(body, day, paths, utcDay(now + kDayMs), &tomorrow);
                 if (cancelled())
                     return false;
                 std::lock_guard<std::recursive_mutex> lock(tvMu);
@@ -2400,6 +2402,17 @@ int main(int argc, char** argv) {
                 attemptedDay = day;
                 if (ok) {
                     dayPaths.swap(paths);
+                    tomorrowPaths.swap(tomorrow);
+                    guideRetryMs.clear();
+                    // Retain the preview through rollover while the live day loads.
+                    for (auto it = guideDays.begin(); it != guideDays.end();) {
+                        const auto a = dayPaths.find(it->first), b = tomorrowPaths.find(it->first);
+                        if ((a != dayPaths.end() && a->second == it->second.path) ||
+                            (b != tomorrowPaths.end() && b->second == it->second.path))
+                            ++it;
+                        else
+                            it = guideDays.erase(it);
+                    }
                     indexDay = day;
                 }
                 refreshIndexMs = zapSteadyMs() + (ok ? 300000 : 30000);
@@ -2439,30 +2452,59 @@ int main(int argc, char** argv) {
             }
             return tvSess->setManifest(dest, std::move(man));
         };
-        auto formatGuideClock = []() -> std::string {
-            const std::time_t now = std::time(nullptr);
-            struct tm lt {};
-            if (!localtime_r(&now, &lt))
-                return {};
-            int hr = lt.tm_hour % 12;
-            if (hr == 0)
-                hr = 12;
-            char buf[24];
-            std::snprintf(buf, sizeof(buf), "%d:%02d %s", hr, lt.tm_min, lt.tm_hour >= 12 ? "PM" : "AM");
-            return buf;
+        auto formatGuideClock = [&]() { return misterplex::owenb_osd::guideTime(spelunkrNowMs()); };
+        misterplex::spelunkr::GuideSelection guideSelection;
+        int64_t guideRefreshAt = 0;
+        // Called under tvMu. Look up by stable id because Back When can reorder the lineup.
+        auto extraGuideDay = [&](int idx) -> const misterplex::spelunkr::GuideDay* {
+            if (!tvSess->hasManifest(idx))
+                return nullptr;
+            const auto& channel = tvSess->lineup.channels[idx];
+            if (channel.section == misterplex::spelunkr::kBackWhenSection)
+                return nullptr;
+            const auto it = guideDays.find(channel.id);
+            return it == guideDays.end() ? nullptr : &it->second;
         };
-        int64_t lastGuideClockRefreshMs = 0;
+        // Under tvMu. A requested tune alone is not evidence of playback.
+        int guidePlayingIndex = -1;
+        auto playingGuideRow = [&](int64_t now) {
+            const auto gen = spelunkrPlayGen.load();
+            const bool card = rowGeneration && tvSess->tv.current(rowGeneration) &&
+                              stationCard.card && !stationCard.unavailable && now < rowEndMs;
+            const bool picture = gen && tvSess->tv.current(gen) && player.playing() &&
+                                 spelunkrFirstPicLoggedGen.load() == gen &&
+                                 (gen != rowGeneration || now < rowEndMs);
+            return card || picture ? tvSess->tv.index() : -1;
+        };
         auto publishGuide = [&]() {
             std::lock_guard<std::recursive_mutex> lock(tvMu);
             if (!tvSess)
                 return;
+            auto& session = *tvSess;
+            const auto now = spelunkrNowMs();
+            if (!session.guideOpen)
+                guideSelection = {};
+            else
+                guideSelection.followClock(now);
             std::vector<misterplex::owenb_osd::FormattedGuideRow> rows;
-            for (const auto& g : tvSess->guideRows(spelunkrNowMs())) {
-                rows.push_back(misterplex::owenb_osd::formatSpelunkrGuideRow(
-                    g.section, g.dial, g.name, g.nowTitle, g.nextTitle, g.remainingMin, g.progressPct));
+            guideRefreshAt = now + 15000;
+            if (session.guideOpen) {
+                guidePlayingIndex = playingGuideRow(now);
+                const int room = player.spelunkrGuidePageRows();
+                session.syncGuideViewToCursor(room);
+                rows.resize(session.lineup.channels.size());
+                // Preserve global channel indices, but only build visible
+                // tracks and a small margin for a raster change while tuning.
+                const int first = std::max(0, session.guideViewStart - 4);
+                const int last = std::min(int(rows.size()), session.guideViewStart + room + 4);
+                for (int i = first; i < last; ++i)
+                    rows[i] = misterplex::spelunkr::timelineRow(session.lineup.channels[i], session.mans[i],
+                                                               now, guideSelection.timeMs, guideRefreshAt,
+                                                               guideSelection.channel && i == session.guideCursor,
+                                                               extraGuideDay(i), i == guidePlayingIndex);
             }
-            player.setSpelunkrGuideOverlay(tvSess->guideOpen, tvSess->guideCursor, tvSess->guideViewStart,
-                                           std::move(rows), tvSess->guideOpen ? formatGuideClock() : std::string());
+            player.setSpelunkrGuideOverlay(session.guideOpen, session.guideCursor, session.guideViewStart,
+                                           std::move(rows), session.guideOpen ? misterplex::owenb_osd::guideTime(now) : "");
         };
         // Caller holds tvMu and has verified the active station card.
         auto showStationInfo = [&](int curIdx) {
@@ -2471,7 +2513,7 @@ int main(int argc, char** argv) {
             const auto now = spelunkrNowMs();
             int64_t refresh = now + 15000;
             const auto info = misterplex::spelunkr::timelineRow(
-                ch, tvSess->mans[curIdx], now, 0, refresh);
+                ch, tvSess->mans[curIdx], now, 0, refresh, false, extraGuideDay(curIdx));
             player.showSpelunkrBanner("CH " + std::to_string(ch.dial), ch.name, info.nowTitle);
             player.setSpelunkrBannerMeta(info.source, info.nextTitle, info.remainingMin,
                                          info.progressPct, formatGuideClock());
@@ -3765,6 +3807,7 @@ int main(int argc, char** argv) {
                     misterplex::spelunkr::abandonDeferredResume(tvAwaitingBackWhenResume, [&] {
                         player.setSpelunkrDeferResume(false);
                     });
+                    guideSelection = {};
                     tvSess->toggleGuide(player.spelunkrGuidePageRows());
                     publishGuide();
                     return;
@@ -3816,6 +3859,16 @@ int main(int argc, char** argv) {
                                  tvSess->guideCursor);
                     return;
                 }
+                if (c == misterplex::PlaybackCommand::GuideEarlier || c == misterplex::PlaybackCommand::GuideLater) {
+                    if (tvSess->guideOpen) {
+                        const auto idx = tvSess->guideCursor;
+                        guideSelection.move(tvSess->hasManifest(idx) ? &tvSess->mans[idx] : nullptr,
+                                            spelunkrNowMs(), c == misterplex::PlaybackCommand::GuideLater,
+                                            extraGuideDay(idx));
+                        publishGuide();
+                    }
+                    return;
+                }
                 if (tvSess->guideOpen && (c == misterplex::PlaybackCommand::PageUp ||
                                           c == misterplex::PlaybackCommand::PageDown)) {
                     const int delta = (c == misterplex::PlaybackCommand::PageDown) ? 1 : -1;
@@ -3824,6 +3877,10 @@ int main(int argc, char** argv) {
                     return;
                 }
                 if (c == misterplex::PlaybackCommand::GuideTune) {
+                    if (tvSess->guideOpen && !guideSelection.acceptLive()) {
+                        publishGuide();
+                        return;
+                    }
                     misterplex::spelunkr::abandonDeferredResume(tvAwaitingBackWhenResume, [&] {
                         player.setSpelunkrDeferResume(false);
                     });
@@ -3900,6 +3957,114 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::recursive_mutex> lock(tvMu);
                     return tvStopping || g_stop.load();
                 };
+                // Only this worker owns retry state. A manual tune can fill a
+                // missing row independently, so recheck it before each retry.
+                std::unordered_map<std::string, misterplex::spelunkr::GuideRetry> missing;
+                auto retryVisible = [&]() -> bool {
+                    if (missing.empty())
+                        return false;
+                    auto interrupted = [&] {
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        return tvStopping || g_stop.load() || !tvSess || !tvSess->guideOpen ||
+                               spelunkrPlayJobsInFlight.load() > 0;
+                    };
+                    int idx = -1;
+                    std::string id;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        if (interrupted() || zapSteadyMs() >= refreshIndexMs)
+                            return false;
+                        const int first = std::max(0, tvSess->guideViewStart);
+                        const int last = std::min(int(tvSess->lineup.channels.size()),
+                                                  first + player.spelunkrGuidePageRows());
+                        for (int i = first; i < last; ++i) {
+                            const auto& ch = tvSess->lineup.channels[i];
+                            if (ch.section == misterplex::spelunkr::kBackWhenSection)
+                                continue;
+                            const auto it = missing.find(ch.id);
+                            if (it == missing.end())
+                                continue;
+                            if (tvSess->hasManifest(i)) {
+                                missing.erase(it);
+                                continue;
+                            }
+                            if (it->second.dueMs <= zapSteadyMs()) {
+                                idx = i;
+                                id = ch.id;
+                                if (i == tvSess->guideCursor)
+                                    break;
+                            }
+                        }
+                    }
+                    if (idx < 0)
+                        return false;
+                    if (ensureManifest(idx, interrupted)) {
+                        missing.erase(id);
+                        publishGuide();
+                    } else if (!interrupted()) {
+                        missing[id].failed(zapSteadyMs());
+                    }
+                    return true;
+                };
+                // Use idle guide-worker time for at most one visible channel per pass.
+                auto previewDay = [&] {
+                    using namespace misterplex::spelunkr;
+                    const auto now = spelunkrNowMs();
+                    const auto midnight = now - now % kDayMs + kDayMs;
+                    std::string id, path;
+                    auto interrupted = [&] {
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        return tvStopping || g_stop.load() || !tvSess || !tvSess->guideOpen ||
+                               guideSelection.channel || spelunkrPlayJobsInFlight.load() > 0;
+                    };
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(tvMu);
+                        if (interrupted() || tomorrowPaths.empty() || indexDay != utcDay(now))
+                            return;
+                        const auto focus = std::max<int64_t>(now, guideSelection.timeMs);
+                        const int first = std::max(0, tvSess->guideViewStart);
+                        const int last = std::min(int(tvSess->lineup.channels.size()),
+                                                  first + player.spelunkrGuidePageRows());
+                        for (int i = first; i < last; ++i) {
+                            const auto& ch = tvSess->lineup.channels[i];
+                            if (ch.section == kBackWhenSection || !tvSess->hasManifest(i))
+                                continue;
+                            const auto& man = tvSess->mans[i];
+                            // A long final program may reach midnight even outside the HD window.
+                            if (focus + 8 * kGuideQuarterMs < midnight && focus < man.items.back().rowStartMs)
+                                continue;
+                            const auto entry = tomorrowPaths.find(ch.id);
+                            if (entry == tomorrowPaths.end())
+                                continue;
+                            const auto* cached = extraGuideDay(i);
+                            if ((cached && cached->path == entry->second) ||
+                                guideRetryMs[entry->second] > zapSteadyMs())
+                                continue;
+                            id = ch.id;
+                            path = entry->second;
+                            if (i == tvSess->guideCursor)
+                                break;
+                        }
+                    }
+                    if (path.empty())
+                        return;
+                    Manifest preview;
+                    std::string body;
+                    int status = 0;
+                    const bool ok = fetchBroadcast(path, body, status, interrupted) &&
+                                    parseTimetableDay(body, id, path, midnight, preview);
+                    GuideDay listings(preview);
+                    std::lock_guard<std::recursive_mutex> lock(tvMu);
+                    const auto entry = tomorrowPaths.find(id);
+                    if (interrupted() || entry == tomorrowPaths.end() || entry->second != path)
+                        return;
+                    if (!ok) {
+                        guideRetryMs[path] = zapSteadyMs() + 30000;
+                        return;
+                    }
+                    guideDays.insert_or_assign(id, std::move(listings));
+                    publishGuide();
+                };
                 while (!cancelled()) {
                     const auto day = misterplex::spelunkr::utcDay(spelunkrNowMs());
                     int count;
@@ -3912,12 +4077,28 @@ int main(int argc, char** argv) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(50));
                         if (cancelled())
                             return;
-                        if (!ensureManifest(i, cancelled) && !cancelled())
-                            std::fprintf(stderr, "misterplexd: spelunkr guide channel %d unavailable\n", i);
-                        if (!cancelled())
-                            publishGuide();
+                        const bool loaded = ensureManifest(i, cancelled);
+                        if (!cancelled()) {
+                            std::lock_guard<std::recursive_mutex> lock(tvMu);
+                            if (i < static_cast<int>(tvSess->lineup.channels.size())) {
+                                const auto& ch = tvSess->lineup.channels[i];
+                                if (loaded)
+                                    missing.erase(ch.id);
+                                else if (ch.section != misterplex::spelunkr::kBackWhenSection) {
+                                    missing[ch.id].failed(zapSteadyMs());
+                                    std::fprintf(stderr, "misterplexd: guide unavailable dial=%d id=%s\n",
+                                                 ch.dial, ch.id.c_str());
+                                }
+                            }
+                            if (tvSess->guideOpen && i >= tvSess->guideViewStart &&
+                                i < tvSess->guideViewStart + player.spelunkrGuidePageRows())
+                                publishGuide();
+                        }
+                        retryVisible();
                     }
                     for (int i = 0; i < 1200 && !cancelled(); ++i) {
+                        if (!retryVisible())
+                            previewDay();
                         std::this_thread::sleep_for(std::chrono::milliseconds(250));
                         std::lock_guard<std::recursive_mutex> lock(tvMu);
                         if (day != misterplex::spelunkr::utcDay(spelunkrNowMs()) || zapSteadyMs() >= refreshIndexMs)
@@ -7498,13 +7679,11 @@ int main(int argc, char** argv) {
             }
             {
                 bool refreshGuide = false;
-                const int64_t nowSteady = zapSteadyMs();
                 {
                     std::lock_guard<std::recursive_mutex> lock(tvMu);
-                    if (tvSess->guideOpen && (lastGuideClockRefreshMs == 0 || nowSteady - lastGuideClockRefreshMs >= 15000)) {
-                        lastGuideClockRefreshMs = nowSteady;
-                        refreshGuide = true;
-                    }
+                    const auto now = spelunkrNowMs();
+                    refreshGuide = tvSess->guideOpen && (now >= guideRefreshAt || guideRefreshAt - now > 15000 ||
+                                                         playingGuideRow(now) != guidePlayingIndex);
                 }
                 if (refreshGuide)
                     publishGuide();

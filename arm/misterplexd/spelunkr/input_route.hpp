@@ -26,9 +26,11 @@ inline bool spelunkrTvForwardsToFrontend(PlaybackCommand c, bool guideOpen) {
     case PlaybackCommand::SkipBack:
     case PlaybackCommand::Info:
         return true;
+    case PlaybackCommand::GuideEarlier:
+    case PlaybackCommand::GuideLater:
     case PlaybackCommand::PageUp:
     case PlaybackCommand::PageDown:
-        // #655: Left/Right page the open Streaming Guide. Closed guide: stay inert.
+        // Navigation applies only to the open guide.
 #ifdef MUT_SPELUNKR_TV_FWD_PAGE_OFF
         return false;
 #else

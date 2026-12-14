@@ -727,29 +727,19 @@ inline ObRoute obRoute(ObNav n, const ObMenuState& s) {
         return cmd(s.spelunkrGuideOpen ? PlaybackCommand::GuideClose : PlaybackCommand::Info);
       if (n == ObNav::Back)
         return s.spelunkrGuideOpen ? cmd(PlaybackCommand::GuideClose) : ObRoute{};
-#ifndef MUT_SPELUNKR_GUIDE_LR_OFF
       if (s.spelunkrGuideOpen) {
-#ifndef MUT_SPELUNKR_GUIDE_LR_SWAP
-        if (n == ObNav::Left)
-            return cmd(PlaybackCommand::PageUp);
-        if (n == ObNav::Right)
-            return cmd(PlaybackCommand::PageDown);
-#else
-        if (n == ObNav::Left)
-            return cmd(PlaybackCommand::PageDown);
-        if (n == ObNav::Right)
-            return cmd(PlaybackCommand::PageUp);
-#endif
+        if (n == ObNav::Left || n == ObNav::Right)
+          return cmd(n == ObNav::Left ? PlaybackCommand::GuideEarlier : PlaybackCommand::GuideLater);
+        if (n == ObNav::PageUp || n == ObNav::PageDown)
+          return cmd(n == ObNav::PageUp ? PlaybackCommand::PageUp : PlaybackCommand::PageDown);
       }
-#endif
       if (n == ObNav::Up || n == ObNav::PageUp)
         return cmd(PlaybackCommand::ChannelUp);
       if (n == ObNav::Down || n == ObNav::PageDown)
         return cmd(PlaybackCommand::ChannelDown);
       if (n == ObNav::Select || n == ObNav::PlayPause)
-        return cmd((s.spelunkrGuideOpen || !s.playing)
-                       ? PlaybackCommand::GuideTune
-                       : PlaybackCommand::GuideToggle);  // GH#411: never Plex pause (frozen frame / CH 8)
+        // A selects only a visible guide row, even before first picture.
+        return cmd(s.spelunkrGuideOpen ? PlaybackCommand::GuideTune : PlaybackCommand::GuideToggle);
       return {};
     }
     if (n == ObNav::Menu || (n == ObNav::Aux && !s.playing)) {

@@ -100,6 +100,8 @@ inline bool browseOpForVisibleCommand(PlaybackCommand c, BrowseOp& op) {
     case PlaybackCommand::ChannelDown:
     case PlaybackCommand::GuideToggle:
     case PlaybackCommand::GuideTune:
+    case PlaybackCommand::GuideEarlier:
+    case PlaybackCommand::GuideLater:
     case PlaybackCommand::GuideClose:
     case PlaybackCommand::AirplayArtToggle:
     case PlaybackCommand::None: return false;
