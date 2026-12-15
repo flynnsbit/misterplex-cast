@@ -70,7 +70,14 @@ int main() {
     assert(session.setLineup(std::move(channels)));
     const auto original = session.selectIndex(2);
     session.toggleGuide(4);
+    assert(!session.closeGuideIfActive(false));  // startup or retry after failure
+    assert(session.guideOpen);
+    assert(session.closeGuideIfActive(true));
+    assert(!session.guideOpen && session.tv.current(original.generation));
+    assert(!session.closeGuideIfActive(true));   // closed guide
+    session.toggleGuide(4);
     session.guideCursor = 8;
+    assert(!session.closeGuideIfActive(true));   // another channel still tunes
     session.guideViewStart = 6;
     for (bool reopening : {false, true}) {
         assert(!spelunkr::resumeChromeToArm(session, "channel-2", false, reopening, false, false).arm);

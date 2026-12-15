@@ -3893,6 +3893,10 @@ int main(int argc, char** argv) {
                         publishGuide();
                         return;
                     }
+                    if (tvSess->closeGuideIfActive(player.spelunkrUiPending() || playingGuideRow(spelunkrNowMs()) >= 0)) {
+                        publishGuide();
+                        return;
+                    }
                     misterplex::spelunkr::abandonDeferredResume(tvAwaitingBackWhenResume, [&] {
                         player.setSpelunkrDeferResume(false);
                     });

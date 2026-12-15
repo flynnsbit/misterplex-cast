@@ -231,6 +231,15 @@ public:
         guideCursor = idx;
         return t;
     }
+    // A pinned dial alone can be the startup selection or a failed tune.
+    // Only dismiss OK on the current row while it is playing or opening.
+    bool closeGuideIfActive(bool active) {
+        if (!guideOpen || !active || guideCursor < 0 || guideCursor != tv.index())
+            return false;
+        guideOpen = false;
+        return true;
+    }
+
     // Bump generation and move the dial without waiting on a manifest GET.
     TuneResult selectIndex(int idx) {
         TuneResult t;
