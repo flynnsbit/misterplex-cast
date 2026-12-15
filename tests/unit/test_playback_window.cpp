@@ -1,10 +1,47 @@
 #include "spelunkr/playback_window.hpp"
 #include "spelunkr/prefetch_timeout.hpp"
+#include "libmisterplex/owenb_prefetch.hpp"
 #include <cassert>
 #include <vector>
 
 using misterplex::spelunkr::PlaybackWindow;
+namespace {
+using namespace misterplex::owenb;
+struct InterlacedSource : IMediaSource {
+    bool mbaff;
+    explicit InterlacedSource(bool adaptive) : mbaff(adaptive) {}
+    VideoFormat videoFormat() const override { return {720, 480, 30000, 1001, true}; }
+    SourceRead read(MediaPacket& p, std::string&) override {
+        // Channel 51, Spaceketeers. Flip only mb_adaptive_frame_field_flag
+        // to exercise the supported field-coded path at the same resolution.
+        p.data = {0,0,0,1, 0x67,0x64,0,0x1e,0xac,0xd9,0x80,0xb4,0x7b,0x7f,0xe0,1,
+                  0,1,0x2d,0x41,0x81,0x81,0x90,0,0,0x3e,0x90,0,0x0e,0xa6,1,0xf1,0x42,0x99,0xa0};
+        if (!mbaff)
+            p.data[12] &= ~2u;
+        p.kind = MediaPacket::Kind::Video;
+        p.keyframe = true;
+        return SourceRead::Packet;
+    }
+};
+void checkInterlacing(bool adaptive, bool checkCaps) {
+    PrefetchLimits limits;
+    limits.requireCoreCaps = checkCaps;
+    std::string err;
+    auto source = [adaptive](const OpenRequest&, std::string&) {
+        return std::make_unique<InterlacedSource>(adaptive);
+    };
+    auto ready = prefetchInput(source, {}, {}, err, limits);
+    if (adaptive && checkCaps)
+        assert(!ready && err == "unsupported video format: MBAFF");
+    else
+        assert(ready && err.empty());
+}
+} // namespace
+
 int main() {
+    checkInterlacing(true, true);
+    checkInterlacing(false, true);
+    checkInterlacing(true, false);
     // Adult Swim Block (May 2004), dial 54. A cold open timed out
     // after 17.6 MB of a 25.9 MB index despite sustained progress.
     using misterplex::spelunkr::largeHeaderExtension;

@@ -2763,7 +2763,8 @@ int main(int argc, char** argv) {
                                  np0.dial, static_cast<unsigned long long>(gen), detail.c_str());
                     np0.holdUntilBoundary(detail.find("unsupported resolution") != std::string::npos
                                               ? "unsupported resolution"
-                                              : detail.find("non-H.264") != std::string::npos
+                                              : detail.find("non-H.264") != std::string::npos ||
+                                                detail.find("unsupported video format") != std::string::npos
                                                     ? "unsupported video format" : "");
                     return;
                 }
@@ -3543,6 +3544,10 @@ int main(int argc, char** argv) {
             }
             if (misterplex::spelunkr::archiveLocatorGoneMessage(prefetchFail))
                 archiveCache.dropLocator(np.archiveId, np.file);
+            if (!prefetched && prefetchFail.rfind("unsupported video format", 0) == 0) {
+                fail(prefetchFail);
+                return;
+            }
             if (!prefetched && prefetchFail.rfind("unsupported resolution", 0) == 0) {
                 if (np0.timetable) {
                     fail(prefetchFail);
