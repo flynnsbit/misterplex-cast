@@ -1901,6 +1901,10 @@ int main(int argc, char** argv) {
     // present path, so they are set up either way; only the paint/idle/poll workers wait for one.
     // Gating them on initPresent left browseTargets empty and browseV2_ false: the legacy library_
     // page opened with no server and no fetch (rows=0).
+    // Recover stale fbcon ownership before Spelunkr can paint its landing screen.
+    // After mapping fb0 the marker belongs to this daemon, and restoring it
+    // would let the console cursor overwrite the active overlay.
+    player.owenbFbconAtStart();
     const bool presentOk = player.initPresent();
     if (!presentOk)
         std::fprintf(stderr, "misterplexd: WARNING no present path — companion only (browse still set up)\n");
@@ -4246,7 +4250,6 @@ int main(int argc, char** argv) {
     }
     comp.setName(name);
     player.setObIdleName(spelunkrOn ? misterplex::service::label(true) : name);
-    player.owenbFbconAtStart();   // OWENB-P1B 0009: attach a console a dead daemon left detached (G15)
     comp.setMachineId(machineId);
     comp.setPort(static_cast<uint16_t>(port));
     comp.setLanPreferredBase(defaultPms);
