@@ -30,6 +30,9 @@
 #include <deque>
 #include <memory>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -44,6 +47,32 @@ extern "C" {
 
 namespace misterplex::owenb {
 namespace {
+
+#ifdef __linux__
+// MiSTer can launch the daemon pinned to CPU 1. Large MP4 sample tables
+// then contend with playback for seconds even on a cache hit. Let just the
+// opening thread use either core until the scheduled stream has opened.
+class SpelunkrOpenAffinity {
+    cpu_set_t saved{};
+    bool changed = false;
+public:
+    explicit SpelunkrOpenAffinity(bool enabled) {
+        if (!enabled || sched_getaffinity(0, sizeof saved, &saved) != 0 ||
+            CPU_COUNT(&saved) != 1 || !CPU_ISSET(1, &saved))
+            return;
+        cpu_set_t both = saved;
+        CPU_SET(0, &both);
+        changed = sched_setaffinity(0, sizeof both, &both) == 0;
+    }
+    SpelunkrOpenAffinity(const SpelunkrOpenAffinity&) = delete;
+    SpelunkrOpenAffinity& operator=(const SpelunkrOpenAffinity&) = delete;
+    ~SpelunkrOpenAffinity() {
+        if (changed && sched_setaffinity(0, sizeof saved, &saved) != 0)
+            fprintf(stderr, "misterplexd: spelunkr: restoring open affinity failed errno=%d\n", errno);
+    }
+};
+#endif
+
 
 // Wall time includes SD, network and scheduling waits. Measure CPU on
 // just the opening thread so other playback and guide work is excluded.
@@ -396,7 +425,12 @@ public:
                 ? misterplex::httprange::probeName(req.url)
                 : req.url;
         const auto demuxStart = std::chrono::steady_clock::now();
-        const int rc = avformat_open_input(&fmt_, openName.c_str(), nullptr, &o);
+        const int rc = [&] {
+#ifdef __linux__
+            SpelunkrOpenAffinity affinity(wantHeaderCache && req.scheduledSeekMs);
+#endif
+            return avformat_open_input(&fmt_, openName.c_str(), nullptr, &o);
+        }();
         const auto openEnd = std::chrono::steady_clock::now();
         av_dict_free(&o);
         if (usedHeaderIo) {
