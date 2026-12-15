@@ -154,6 +154,8 @@ struct UiModel {
         }
         if (spelunkrTitle.empty() && !title.empty())
             spelunkrTitle = title;
+        if (!spelunkrSynopsis.empty())
+            return;  // Display pinned the description before the first picture.
         bannerShowUntilMs = now + misterplex::spelunkr::kSpelunkrBannerMs;
         bannerGoneMs = now + misterplex::spelunkr::kSpelunkrBannerMs + misterplex::spelunkr::kSpelunkrBannerFadeMs;
     }
@@ -716,9 +718,19 @@ public:
     bool advanceSpelunkrDisplay(int64_t now, const std::string& dial, const std::string& description) {
         bool handled = false;
         update([&](UiModel& m) {
-            if (m.pending || m.spelunkrTuning || m.scheduledBreak || m.spelunkrDial.empty() ||
-                (!dial.empty() && dial != m.spelunkrDial) ||
-                (m.spelunkrSynopsis.empty() && now >= m.bannerGoneMs))
+            if (m.scheduledBreak || m.spelunkrDial.empty() || (!dial.empty() && dial != m.spelunkrDial))
+                return;
+            if (m.pending && m.spelunkrTuning && m.bannerGoneMs == 0) {
+                // The compact tuning banner owns the pending cue until first picture.
+                // Display and Back can collapse its details without cancelling the cue.
+                if (!m.spelunkrSynopsis.empty())
+                    m.spelunkrSynopsis.clear();
+                else if (!description.empty())
+                    m.spelunkrSynopsis = description;
+                handled = true;
+                return;
+            }
+            if (m.pending || m.spelunkrTuning || (m.spelunkrSynopsis.empty() && now >= m.bannerGoneMs))
                 return;
             handled = true;
             if (description.empty() || !m.spelunkrSynopsis.empty()) {
@@ -736,8 +748,12 @@ public:
     void setSpelunkrGuide(bool open, int cursor, int viewStart, std::vector<LibraryRow> rows,
                           std::string clockText = {}) {
         update([open, cursor, viewStart, rows = std::move(rows), clockText = std::move(clockText)](UiModel& m) mutable {
-            if (open && !m.spelunkrSynopsis.empty())
-                m.clearSpelunkrBannerFields();
+            if (open && !m.spelunkrSynopsis.empty()) {
+                if (m.pending)
+                    m.spelunkrSynopsis.clear();
+                else
+                    m.clearSpelunkrBannerFields();
+            }
             m.spelunkrGuideOpen = open;
             m.spelunkrGuideCursor = cursor;
             m.spelunkrGuideViewStart = viewStart;

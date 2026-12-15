@@ -7,7 +7,26 @@ int main() {
     ui.setSpelunkrMode(true);
     const std::string synopsis(240, 'W');
     ui.armPlayPending(1, {}, "CH 52", "OVATV");
-    assert(!ui.advanceSpelunkrDisplay(100, "CH 52", synopsis) && ui.pending());
+    assert(!ui.advanceSpelunkrDisplay(90, "CH 51", synopsis));
+    assert(ui.advanceSpelunkrDisplay(100, "CH 52", synopsis));
+    const auto tuning = ui.snapshot().resolve(101);
+    assert(tuning.spelunkrBanner.tuning && tuning.spelunkrBanner.description == synopsis);
+    assert(ui.advanceSpelunkrDisplay(110, "CH 52", synopsis));
+    assert(ui.snapshot().resolve(111).spelunkrBanner.description.empty());
+    assert(ui.advanceSpelunkrDisplay(120, "CH 52", synopsis));
+    assert(ui.advanceSpelunkrDisplay(130, {}, {})); // Back
+    assert(ui.snapshot().resolve(131).spelunkrBanner.tuning);
+    assert(ui.advanceSpelunkrDisplay(140, "CH 52", synopsis));
+    ui.setSpelunkrGuide(true, 0, 0, {});
+    ui.setSpelunkrGuide(false, 0, 0, {});
+    assert(ui.snapshot().resolve(150).spelunkrBanner.description.empty());
+    assert(ui.snapshot().pendingGen == 1 && ui.pending());
+    assert(ui.advanceSpelunkrDisplay(160, "CH 52", synopsis));
+    ui.clearPlayPending(1, 170);
+    const auto pinned = ui.snapshot().resolve(60000);
+    assert(!pinned.spelunkrBanner.tuning && pinned.spelunkrBanner.description == synopsis);
+    ui.armPlayPending(1, {}, "CH 52", "OVATV");
+    assert(ui.advanceSpelunkrDisplay(180, "CH 52", {}) && ui.pending());
     ui.clearPlayPending(1, 200);
     const auto automatic = ui.snapshot().resolve(300);
     assert(automatic.spelunkrBanner.on && automatic.spelunkrBanner.description.empty());
@@ -78,6 +97,7 @@ int main() {
         r.h = height;
         r.interlaced = height == 480;
         const auto screen = layoutFor(r);
+        assert(!planFrame(tuning, screen).synopsis.empty());
         const auto panel = planFrame(expanded, screen);
         assert(!panel.synopsis.empty() && panel.synopsis.y == panel.spelunkrBanner.bottom());
         assert(panel.synopsis.bottom() <= screen.safe.bottom());
