@@ -46,7 +46,9 @@ inline constexpr int kBackWhenRetryMaxSec = 600;  // cap exponential backoff at 
 inline constexpr int64_t kBackWhenMaxHorizonSec = 7 * 24 * 3600;
 inline constexpr int64_t kBackWhenMaxSleepSec = 24 * 3600;
 inline constexpr int kBackWhenRefreshLeadSec = 600;  // refresh 10 min before valid_until
-inline constexpr size_t kBackWhenMaxBody = 4u << 20;
+// The six-hour schedule with pods exceeded 4 MiB in December 2026.
+// Keep the download and disk cache bounded by the same limit.
+inline constexpr size_t kBackWhenMaxBody = 8u << 20;
 
 inline int backWhenDial(int officialNum) {
     if (officialNum <= 0 || officialNum > std::numeric_limits<int>::max() - kBackWhenDialBase)
@@ -548,7 +550,9 @@ inline bool loadBackWhenSection(const std::string& lineupBody, const std::string
     std::vector<BackWhenSchedule> sch;
     if (!parseBackWhenLineup(lineupBody, lu))
         return false;
-    parseBackWhenSchedules(schedBody, sch, validUntil);
+    // A truncated HTTP 200 must not replace the last good section or cache.
+    if (!parseBackWhenSchedules(schedBody, sch, validUntil))
+        return false;
     if (!buildBackWhenSection(lu, sch, out, mans))
         return false;
     if (nowSec > 0) {

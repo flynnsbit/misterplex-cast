@@ -1,5 +1,6 @@
 // g++ -std=c++17 -Ihost -Iarm/misterplexd tests/unit/test_spelunkr_timetable.cpp -o /tmp/timetable && /tmp/timetable
 #include "spelunkr/music.hpp"
+#include "spelunkr/backwhen.hpp"
 #include "spelunkr/fe.hpp"
 #include "spelunkr/guide_timeline.hpp"
 #include <cassert>
@@ -7,6 +8,19 @@
 using namespace misterplex::spelunkr;
 
 int main() {
+    // A successful HTTP response cut at the former 4 MiB limit must
+    // never replace a good section with NO PROGRAMME placeholders.
+    {
+        const std::string lineup = R"({"channels":[{"id":"bw","kind":"ia","num":2}]})";
+        const std::string schedule = R"({"valid_until":200,"schedules":{"bw":{"items":[{"t":"Show","s":100,"d":60,"u":"https://backwhen.stream/show.mp4"}]}}})";
+        Lineup channels;
+        std::vector<Manifest> rows;
+        assert(kBackWhenMaxBody >= 4259173);
+        assert(loadBackWhenSection(lineup, schedule, channels, rows, 105));
+        assert(rows.size() == 1 && rows[0].items.front().title == "Show");
+        assert(!loadBackWhenSection(lineup, schedule.substr(0, schedule.size()-1), channels, rows, 105));
+        assert(rows.size() == 1 && rows[0].items.front().title == "Show");
+    }
     constexpr int64_t midnight = 1797120000000;
     assert(utcDay(midnight - 1) == "2026-12-12");
     assert(utcDay(midnight) == "2026-12-13");
