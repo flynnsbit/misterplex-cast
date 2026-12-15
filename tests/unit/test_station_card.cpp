@@ -22,9 +22,24 @@ int main() {
     assert(ui.snapshot().resolve(150).spelunkrBanner.description.empty());
     assert(ui.snapshot().pendingGen == 1 && ui.pending());
     assert(ui.advanceSpelunkrDisplay(160, "CH 52", synopsis));
+    // playOwenbRoute resets the decoder UI and restores the pending banner
+    // before the first-picture callback runs.
+    ui.update([](UiModel& m) {
+        m.resetForPlayback(true);
+        m.pending = m.spelunkrTuning = true;
+        m.pendingGen = 1;
+        m.spelunkrDial = "CH 52";
+        m.spelunkrName = "OVATV";
+    });
+    assert(ui.snapshot().resolve(165).spelunkrBanner.description == synopsis);
     ui.clearPlayPending(1, 170);
     const auto pinned = ui.snapshot().resolve(60000);
     assert(!pinned.spelunkrBanner.tuning && pinned.spelunkrBanner.description == synopsis);
+    auto nextProgram = ui.snapshot();
+    nextProgram.resetForPlayback(true);
+    assert(nextProgram.spelunkrSynopsis.empty());
+    assert(ui.advanceSpelunkrDisplay(60001, "CH 52", synopsis));
+    assert(!ui.snapshot().resolve(60002).spelunkrBanner.on);
     ui.armPlayPending(1, {}, "CH 52", "OVATV");
     assert(ui.advanceSpelunkrDisplay(180, "CH 52", {}) && ui.pending());
     ui.clearPlayPending(1, 200);

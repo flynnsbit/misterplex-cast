@@ -200,6 +200,10 @@ struct UiModel {
     void resetForPlayback(bool liveTv) {
         UiModel fresh;
         fresh.spelunkr = liveTv;
+        // The stream opens between Display and first picture. Carry only
+        // details pinned for this pending tune, never a previous program.
+        if (liveTv && pending && spelunkrTuning && !scheduledBreak)
+            fresh.spelunkrSynopsis = std::move(spelunkrSynopsis);
         if (liveTv && spelunkrGuideOpen) {
             fresh.spelunkrGuideOpen = true;
             fresh.spelunkrGuideCursor = spelunkrGuideCursor;
