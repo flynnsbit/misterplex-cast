@@ -611,15 +611,16 @@ struct FailedItemSkip {
     unsigned failedSkips = 0;  // already incremented for this failure
     std::string why;
     ItemIdent ident;  // the failing item, not necessarily the last one that actually played
+    bool sourceError = false;
 };
 
 // Play-thread / play-job -> main-loop handoff (never takes tvMu on the play thread, browse-lane P1-2).
 class FailedItemHandoff {
 public:
     void post(uint64_t generation, int itemIndex, unsigned priorSkips, std::string why,
-              ItemIdent ident = {}) {
+              ItemIdent ident = {}, bool sourceError = false) {
         std::lock_guard<std::mutex> lock(mu_);
-        pending_ = {generation, itemIndex, priorSkips + 1, std::move(why), std::move(ident)};
+        pending_ = {generation, itemIndex, priorSkips + 1, std::move(why), std::move(ident), sourceError};
     }
     FailedItemSkip take() {
         std::lock_guard<std::mutex> lock(mu_);

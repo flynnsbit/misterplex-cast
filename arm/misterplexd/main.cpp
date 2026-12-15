@@ -36,6 +36,7 @@
 #include "spelunkr/archive_resolve.hpp"
 #include "spelunkr/dead_run.hpp"
 #include "spelunkr/fe.hpp"
+#include "spelunkr/live_retry.hpp"
 #include "spelunkr/backwhen.hpp"
 #include "spelunkr/timetable.hpp"
 #include "spelunkr/guide_timeline.hpp"
@@ -2336,9 +2337,24 @@ int main(int argc, char** argv) {
     // Protected by tvMu. A zap or Stop invalidates the scheduled transition.
     uint64_t rowGeneration = 0;
     int64_t rowEndMs = 0;
+    misterplex::spelunkr::LiveRetry liveRetry;
+    misterplex::spelunkr::NowPlaying stationCard;
+    // Called with tvMu held. The row timer remains authoritative during backoff.
+    auto queueLiveRetry = [&](uint64_t gen, const std::string& why) {
+        if (!gen || gen != rowGeneration || tvStopping || !tvSess || !tvSess->tv.current(gen) ||
+            stationCard.card || !misterplex::spelunkr::transientLiveError(why))
+            return false;
+        if (!liveRetry.schedule(gen, zapSteadyMs())) {
+            std::fprintf(stderr, "misterplexd: spelunkr: live retry exhausted gen=%llu\n",
+                         static_cast<unsigned long long>(gen));
+            return false;
+        }
+        std::fprintf(stderr, "misterplexd: spelunkr: live retry queued gen=%llu attempt=%u/%u\n",
+                     static_cast<unsigned long long>(gen), liveRetry.attempts() + 1, liveRetry.limit);
+        return true;
+    };
     uint64_t measureGeneration = 0;
     int64_t measureOriginMs = 0;
-    misterplex::spelunkr::NowPlaying stationCard;
     std::string lastSlide, lastCredit;
     bool stationVideoReady = false, lastVideo = false;
     // Called under tvMu. Music downloads never hold this lock.
@@ -2753,9 +2769,15 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "misterplexd: spelunkr: %s\n", line.c_str());
                 return stage.tPrevMs;
             };
+            bool recoveringLive = false;
             auto fail = [&](const std::string& detail) {
                 jobFailed = true;
                 stopSpelunkrPlutoLiveRemux();
+                if (recoveringLive && np0.timetable && !np0.card) {
+                    std::lock_guard<std::recursive_mutex> lock(tvMu);
+                    if (queueLiveRetry(gen, detail))
+                        return;
+                }
                 if (tJobSet)
                     stageMs("failed", true, detail.c_str());
                 if (np0.timetable && !np0.card) {
@@ -3110,6 +3132,7 @@ int main(int argc, char** argv) {
                     return;
                 // An Archive lookup or a failed-item fallback can outlast a
                 // short commercial. Always return to air at the live boundary.
+                recoveringLive = liveRetry.recovering(gen) && rowEndMs == np0.endMs;
                 rowGeneration = gen;
                 rowEndMs = np0.endMs;
 #if defined(MPX_HAVE_LIBAV) && defined(MPX_HAVE_OWENB_RING)
@@ -3281,7 +3304,7 @@ int main(int argc, char** argv) {
                         // A partial on SD can resume even when the header is too big
                         // for a complete cache entry. A viewer may also retry a cold
                         // timetable row without restarting the daemon.
-                        if (warm || (np0.timetable && (req.viewerTune ||
+                        if (warm || (np0.timetable && (req.viewerTune || recoveringLive ||
                             (!te.url.empty() && headerCachePartialWarm(te.url, te.size, te.etag))))) {
                             archiveCache.clearTuneTimeout(np.archiveId, np.file);
                         } else if (takeSkip(skipDead(np), "prefetch timeout")) {
@@ -3644,6 +3667,10 @@ int main(int argc, char** argv) {
                 // browse-lane #647 P2-7: a large item that blew the 8 s budget is skipped for the
                 // rest of the session (same idea as DeadTailMoov); a later warm header cache
                 // can lift it. Fallback is skip-to-next, not a 15 s retry.
+                if (recoveringLive) {
+                    fail("PREFETCH TIMEOUT");
+                    return;
+                }
                 archiveCache.storeTuneTimeout(np.archiveId, np.file);
                 std::fprintf(stderr, "misterplexd: spelunkr: prefetch timeout before cutover: title=%s\n",
                              np.title.c_str());
@@ -6461,14 +6488,14 @@ int main(int argc, char** argv) {
         doPlay(n);
     });
     if (spelunkrOn) {
-        // P2 11-10: a mid-play NeedsTranscode / SourceError skips the item with a banner (main loop
-        // consumes, like EOF). Play thread: never take tvMu here (browse-lane P1-2).
-        player.setSpelunkrPlayFailedHandler([&](const std::string& why) {
-            const uint64_t g = spelunkrPlayGen.load(std::memory_order_acquire);
+        // The main loop owns recovery. Never take tvMu on the play thread.
+        player.setSpelunkrPlayFailedHandler([&](uint64_t g, bool sourceError, const std::string& why) {
+            if (g != spelunkrPlayGen.load(std::memory_order_acquire))
+                return true;  // stale callback, leave the newer tune alone
             const int item = spelunkrPlayItemIndex.load(std::memory_order_acquire);
             if (g == 0 || item < 0)
                 return false;
-            spelunkrFailedSkip.post(g, item, spelunkrPlayFailedSkips.load(std::memory_order_acquire), why);
+            spelunkrFailedSkip.post(g, item, spelunkrPlayFailedSkips.load(std::memory_order_acquire), why, {}, sourceError);
             return true;
         });
     }
@@ -7726,6 +7753,13 @@ int main(int argc, char** argv) {
                 // kSkipBudgetResetPlayMs, resets the shared consecutive skip budget (watchdog + failed-item
                 // chains). A picture that then fails (late NeedsTranscode) keeps counting toward the landing.
                 const uint64_t budgetGen = spelunkrPlayGen.load(std::memory_order_acquire);
+                const auto retryNow = zapSteadyMs();
+                if (liveRetry.sampleDue(budgetGen, retryNow) && tvSess->tv.current(budgetGen)) {
+                    const bool playing = open && !tvStopping && player.playing() && player.owenbDecodedPicture();
+                    if (liveRetry.notePlayback(budgetGen, retryNow, playing ? player.adFramePositionMs() : -1))
+                        std::fprintf(stderr, "misterplexd: spelunkr: live retry budget reset gen=%llu\n",
+                                     static_cast<unsigned long long>(budgetGen));
+                }
                 if (spelunkrBudgetReset.poll(budgetGen, open, tvStopping, player.playing(),
                                              player.owenbDecodedPicture(), tvSess->tv.current(budgetGen),
                                              zapSteadyMs())) {
@@ -7864,6 +7898,20 @@ int main(int argc, char** argv) {
 #endif
                 if (stationCard.card && open && !tvStopping && tvSess->tv.current(rowGeneration))
                     updateStationCard(spelunkrNowMs());
+                const bool activeRow = open && !tvStopping && tvSess->tv.current(rowGeneration);
+                if (liveRetry.ready(activeRow ? rowGeneration : 0, zapSteadyMs(), rowEndMs - spelunkrNowMs())) {
+                    // Fresh live tune, including a fresh wall-clock seek after probing.
+                    // Keep the end timer armed even if the new open is still blocked.
+                    const int idx = tvSess->tv.index();
+                    const auto gen = tvSess->tv.bumpGeneration();
+                    liveRetry.start(gen);
+                    rowGeneration = gen;
+                    auto r = misterplex::spelunkr::playRequestFor(tvSess->lineup, gen, idx);
+                    std::fprintf(stderr, "misterplexd: spelunkr: live retry dial=%d gen=%llu attempt=%u/%u\n",
+                                 r.dial, static_cast<unsigned long long>(gen), liveRetry.attempts(), liveRetry.limit);
+                    player.beginSpelunkrTune(gen, "CH " + std::to_string(r.dial), tvSess->lineup.channels[idx].name, true);
+                    playQ.post(std::move(r));
+                }
                 if (open && !tvStopping && tvSess->tv.current(rowGeneration) &&
                     spelunkrNowMs() >= rowEndMs && tvSess->hasManifest(tvSess->tv.index())) {
                     const int idx = tvSess->tv.index();
@@ -7916,7 +7964,9 @@ int main(int argc, char** argv) {
               std::lock_guard<std::recursive_mutex> lock(tvMu);
               if (!tvStopping && open && tvSess && tvSess->tv.current(fs.generation)) {
                 const int idx = tvSess->tv.index();
-                if (idx >= 0 && idx < static_cast<int>(tvSess->lineup.channels.size())) {
+                if (fs.sourceError && queueLiveRetry(fs.generation, fs.why)) {
+                    // Leave the current frame and guide alone while waiting.
+                } else if (idx >= 0 && idx < static_cast<int>(tvSess->lineup.channels.size())) {
                   auto r = misterplex::spelunkr::advanceAfterFailedItem(*tvSess, fs.generation, fs.itemIndex,
                                                                         fs.failedSkips);
                   // N16: a channel with no next item moves to the NEXT channel (r.idx differs, no skip carried).

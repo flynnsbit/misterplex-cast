@@ -7790,6 +7790,9 @@ bool MediaPlayer::playOwenbRoute(const std::string& urlOrPath, int64_t startOffs
             std::to_string(attempt) + ")");
         return owenbSeek(ms, {}, generation);
     };
+    // A scheduled tune must rejoin live time. Skip the PMS-only seek and its backoff.
+    if (spelunkrTv_.load())
+        cfg.onPrematureEof = {};
     cfg.onSubtitleSelect = [this, epoch](int subtitleStreamId) {
         if (playEpoch_.load() != epoch)
             return;
@@ -8175,7 +8178,7 @@ void MediaPlayer::owenbPlayEnded(uint64_t epoch, uint64_t generation, owenb::End
         // browse-lane #620 second review P3: CoreLost / RingError land as before; only a failed source skips.
         const bool skipItem = spelunkr::midPlayEndSkipsItem(r == owenb::EndReason::NeedsTranscode,
                                                             r == owenb::EndReason::SourceError);
-        if (!(skipItem && spelunkrPlayFailed_ && spelunkrPlayFailed_(why)))
+        if (!(skipItem && spelunkrPlayFailed_ && spelunkrPlayFailed_(generation, r == owenb::EndReason::SourceError, why)))
             showSpelunkrError(why, true);
     } else if (idleOnOpenFail) {
         std::string name, hint;

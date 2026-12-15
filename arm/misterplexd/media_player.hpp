@@ -775,8 +775,9 @@ public:
         std::string reason;       // printed after "gate fallback: " in resolve's r.detail
         std::string row;          // R2 or R6
     };
-    // P2 11-10: Spelunkr mid-play failure -> true when main will skip the item with a banner.
-    void setSpelunkrPlayFailedHandler(std::function<bool(const std::string&)> h) {
+    // Pass the failing session generation and source/decoder distinction to the TV loop.
+    using SpelunkrFailure = std::function<bool(uint64_t, bool, const std::string&)>;
+    void setSpelunkrPlayFailedHandler(SpelunkrFailure h) {
         spelunkrPlayFailed_ = std::move(h);
     }
     void setGateFallbackHandler(std::function<void(const GateFallbackRequest&)> h) {
@@ -1586,7 +1587,7 @@ private:
     // SPS-gate L3. gateCtx_, gateFallbackPending_ and gateFallbackEpoch_ are guarded by mu_; gateErrorText_ by
     // gateErrMu_ (its own lock: the idle painters read it under presentMu_/r1PaintMu_).
     std::function<void(const GateFallbackRequest&)> gateFallbackHandler_;
-    std::function<bool(const std::string&)> spelunkrPlayFailed_;   // P2 11-10; set once before plays
+    SpelunkrFailure spelunkrPlayFailed_;   // P2 11-10; set once before plays
     gate::GatePlayContext gateCtx_;
     std::optional<GateFallbackRequest> gateFallbackPending_;
     uint64_t gateFallbackEpoch_ = 0;
