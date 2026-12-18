@@ -1,6 +1,7 @@
 #pragma once
 
 #include "owenb_session.hpp"
+#include "h264_sps.hpp"
 #include "remote_h264_transcode.hpp"
 
 #include <atomic>
@@ -260,6 +261,16 @@ inline std::shared_ptr<PrefetchedInput> prefetchInput(const SourceFactory& facto
         bytes += p.data.size();
         if (video == 0 && (p.kind != MediaPacket::Kind::Video || !p.keyframe))
             continue;
+        if (video == 0 && limits.requireCoreCaps) {
+            // The first Annex B keyframe carries the SPS for MP4 streams.
+            // Mirror S_SPS_MBAFF_CHK in the FPGA. PAFF remains supported.
+            // TODO: investigate FPGA MBAFF decoding and revisit this guard if supported.
+            const auto sps = parseFirstSpsAnnexB(p.data.data(), p.data.size());
+            if (sps.valid && sps.mbaff) {
+                err = "unsupported video format: MBAFF";
+                return {};
+            }
+        }
         if (p.kind == MediaPacket::Kind::Video)
             ++video;
         packets.push_back(std::move(p));

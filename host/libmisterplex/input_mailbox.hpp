@@ -64,6 +64,8 @@ enum class PlaybackCommand : uint8_t {
     GuideClose = 22,
     // Daemon-only AirPlay Audio full-screen album art toggle (pad A / Select). PLXI cannot send it.
     AirplayArtToggle = 23,
+    GuideEarlier = 24,
+    GuideLater = 25,
 };
 
 constexpr uint8_t kLegacyMaxInputCommand = static_cast<uint8_t>(PlaybackCommand::Browse);
@@ -382,6 +384,8 @@ inline PlaybackAction mapPlaybackCommand(PlaybackCommand command, bool playing, 
     case PlaybackCommand::ChannelDown:
     case PlaybackCommand::GuideToggle:
     case PlaybackCommand::GuideTune:
+    case PlaybackCommand::GuideEarlier:
+    case PlaybackCommand::GuideLater:
     case PlaybackCommand::GuideClose:
     case PlaybackCommand::AirplayArtToggle:
     case PlaybackCommand::None:

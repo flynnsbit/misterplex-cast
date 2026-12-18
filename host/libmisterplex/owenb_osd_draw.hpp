@@ -85,6 +85,7 @@ struct LibraryRow {
     std::string nextTitle;
     int remainingMin = -1;     // minutes left in current program, or -1 if unknown
     int progressPct = -1;      // 0..100 elapsed percent, or -1 if unknown
+    std::shared_ptr<const GuideTrack> track;
 };
 struct LibraryPage {
     bool open = false;
@@ -177,6 +178,8 @@ struct UiState {
     std::string pendingLabel;
     bool spelunkrStatic = false;
     uint32_t staticFrame = 0;
+    std::string stationCredit, stationText;
+    bool stationVideo = false;
     bool adBreak = false;       // N14: Pluto ad pod dropped -> full-screen stand-by card (ad_break_card.hpp)
     std::string idleHint;       // "" -> "Ready to cast"
     std::string idleName;       // the companion's device name ("" none)
@@ -195,6 +198,7 @@ struct UiState {
     OverscanView overscan;
     // Spelunkr TV (daemon/OSD on the owenb core). Banner fades; guide is a channel list.
     struct SpelunkrBanner {
+        std::string description;
         bool on = false;
         uint8_t alpha = 255;
         std::string dial;
@@ -218,7 +222,7 @@ struct UiState {
     bool anyVisible() const {
         return bar != Bar::Hidden || !chip.empty() || !toasts.empty() || error != ErrorScreen::None || menu.open ||
                idle || pending || library.open || surface || captionArmed || !caption1.empty() || !caption2.empty() ||
-               marker.visible() || overscan.open || spelunkrBanner.on || spelunkrGuide.open || airplayAudio.active
+               marker.visible() || overscan.open || spelunkrBanner.on || spelunkrGuide.open || !stationText.empty() || airplayAudio.active
 #ifndef MUT_ADBREAK_NOT_VISIBLE   // N15 root cause: a card-only state was "nothing visible" -> the overlay was hidden
                || adBreak
 #endif
@@ -268,12 +272,52 @@ inline void mixAmbientKey(uint64_t& h, const UiState& s) {
     h = fnvMix(h, art->ratingKey);
 }
 
+// The guide owns the entire overlay. Hidden playback clocks, captions and
+// station cards must not flip the framebuffer beneath an unchanged grid.
+inline bool guideField(const UiState& s) {
+    return s.spelunkrGuide.open && !s.menu.open && !s.overscan.open && s.error == ErrorScreen::None;
+}
+
 // What is drawn, at the precision it is drawn (seconds for the clocks): equal keys = equal pixels.
 inline uint64_t contentKey(const UiState& s, const Layout& L) {
     uint64_t h = 1469598103934665603ull;
     const int64_t geo[] = {L.W, L.H, L.bar.x, L.bar.y, L.bar.w, L.bar.h, L.safe.x, L.safe.y, L.safe.w,
                            L.safe.h, int64_t(L.par * 65536.0), L.evenLines, int64_t(L.mode)};
     h = fnvMix(h, geo, sizeof geo);
+    if (guideField(s)) {
+        h = fnvMix(h, "SpelunkrGuide");
+        h = fnvMix(h, &s.spelunkrGuide.cursor, sizeof s.spelunkrGuide.cursor);
+        h = fnvMix(h, &s.spelunkrGuide.viewStart, sizeof s.spelunkrGuide.viewStart);
+        h = fnvMix(h, s.spelunkrGuide.clockText);
+        for (const auto& r : s.spelunkrGuide.rows) {
+            h = fnvMix(h, r.text);
+            h = fnvMix(h, r.dial);
+            h = fnvMix(h, r.channelName);
+            h = fnvMix(h, r.nowTitle);
+            h = fnvMix(h, r.nextTitle);
+            if (r.track) {
+                const auto& t = *r.track;
+                const int64_t times[] = {t.originMs, t.nowMs, t.focusMs, t.coverageEndMs,
+                                         t.breakStartMs, t.breakEndMs};
+                h = fnvMix(h, times, sizeof times);
+                h = fnvMix(h, &t.playing, sizeof t.playing);
+                h = fnvMix(h, &t.rewind, sizeof t.rewind);
+                h = fnvMix(h, t.timeRange);
+                h = fnvMix(h, t.channelInfo);
+                h = fnvMix(h, t.programInfo);
+                for (const auto& cell : t.cells) {
+                    const int64_t edges[] = {cell.startMs, cell.endMs};
+                    h = fnvMix(h, edges, sizeof edges);
+                    h = fnvMix(h, cell.title);
+                }
+            }
+            const int32_t meta[2] = {r.remainingMin, r.progressPct};
+            h = fnvMix(h, meta, sizeof meta);
+            const uint8_t src = static_cast<uint8_t>(r.source);
+            h = fnvMix(h, &src, 1);
+        }
+        return h;
+    }
     const int64_t v[] = {int64_t(s.bar),
                          s.positionMs / 1000,
                          s.durationMs / 1000,
@@ -292,7 +336,8 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
                          s.staticFrame,
                          int64_t(s.adBreak)};
     h = fnvMix(h, v, sizeof v);
-    for (const std::string* t : {&s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title, &s.idleHint,
+    h = fnvMix(h, &s.stationVideo, sizeof s.stationVideo);
+    for (const std::string* t : {&s.stationCredit, &s.stationText, &s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title, &s.idleHint,
                                  &s.idleName, &s.caption1, &s.caption2, &s.statusText, &s.pendingLabel})
         h = fnvMix(h, *t);
     const uint8_t capArm = s.captionArmed ? 1 : 0;
@@ -335,27 +380,12 @@ inline uint64_t contentKey(const UiState& s, const Layout& L) {
         h = fnvMix(h, s.spelunkrBanner.dial);
         h = fnvMix(h, s.spelunkrBanner.name);
         h = fnvMix(h, s.spelunkrBanner.title);
+        h = fnvMix(h, s.spelunkrBanner.description);
         h = fnvMix(h, s.spelunkrBanner.nextTitle);
         h = fnvMix(h, s.spelunkrBanner.clockText);
         const int32_t meta[4] = {static_cast<int32_t>(s.spelunkrBanner.source), s.spelunkrBanner.remainingMin,
                                  s.spelunkrBanner.progressPct, s.spelunkrBanner.tuning ? 1 : 0};
         h = fnvMix(h, meta, sizeof meta);
-    }
-    if (s.spelunkrGuide.open) {
-        h = fnvMix(h, &s.spelunkrGuide.cursor, sizeof s.spelunkrGuide.cursor);
-        h = fnvMix(h, &s.spelunkrGuide.viewStart, sizeof s.spelunkrGuide.viewStart);
-        h = fnvMix(h, s.spelunkrGuide.clockText);
-        for (const auto& r : s.spelunkrGuide.rows) {
-            h = fnvMix(h, r.text);
-            h = fnvMix(h, r.dial);
-            h = fnvMix(h, r.channelName);
-            h = fnvMix(h, r.nowTitle);
-            h = fnvMix(h, r.nextTitle);
-            const int32_t meta[2] = {r.remainingMin, r.progressPct};
-            h = fnvMix(h, meta, sizeof meta);
-            const uint8_t src = static_cast<uint8_t>(r.source);
-            h = fnvMix(h, &src, 1);
-        }
     }
     if (s.airplayAudio.active) {
         const int64_t apv[] = {int64_t(s.airplayAudio.active), int64_t(s.airplayAudio.paused),
@@ -380,6 +410,8 @@ inline uint64_t screenKey(const UiState& s, const Layout& L) {
     uint64_t h = 1469598103934665603ull;
     const int64_t geo[] = {L.W, L.H, int64_t(L.mode)};
     h = fnvMix(h, geo, sizeof geo);
+    if (guideField(s))
+        return fnvMix(h, "SpelunkrGuide");
     const int64_t v[] = {int64_t(s.bar), int64_t(s.error), s.menu.open, s.menu.selected,
                          int64_t(s.toasts.size()), int64_t(s.menu.items.size()), int64_t(s.idle),
                          int64_t(s.pending), int64_t(s.spelunkr), int64_t(s.library.open),
@@ -397,7 +429,8 @@ inline uint64_t screenKey(const UiState& s, const Layout& L) {
              {&s.airplayAudio.codec, &s.airplayAudio.title, &s.airplayAudio.artist, &s.airplayAudio.album})
             h = fnvMix(h, *t);
     }
-    for (const std::string* t : {&s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title,
+    h = fnvMix(h, &s.stationVideo, sizeof s.stationVideo);
+    for (const std::string* t : {&s.stationCredit, &s.stationText, &s.title, &s.transport, &s.chip, &s.errorDetail, &s.menu.title,
                                  &s.idleHint, &s.idleName, &s.caption1, &s.caption2, &s.statusText})
         h = fnvMix(h, *t);
     const uint8_t capArm = s.captionArmed ? 1 : 0;
@@ -545,9 +578,62 @@ struct Surface {
 };
 
 // Text: 5x7 cells, 6 columns an advance, sy lines a glyph row, sx256 / 256 pixels a column.
+// Station bumpers use mixed case. Keep the menu's original font untouched.
+inline const uint8_t* stationGlyph(char ch) {
+    static constexpr uint8_t lower[][7] = {
+        {0,0,14,1,15,17,15}, {16,16,30,17,17,17,30}, {0,0,15,16,16,16,15},
+        {1,1,15,17,17,17,15}, {0,0,14,17,31,16,14}, {6,9,8,28,8,8,8},
+        {0,15,17,17,15,1,14}, {16,16,30,17,17,17,17}, {4,0,12,4,4,4,14},
+        {2,0,6,2,2,18,12}, {16,16,18,20,24,20,18}, {12,4,4,4,4,4,14},
+        {0,0,26,21,21,21,21}, {0,0,30,17,17,17,17}, {0,0,14,17,17,17,14},
+        {0,30,17,17,30,16,16}, {0,15,17,17,15,1,1}, {0,0,22,25,16,16,16},
+        {0,0,15,16,14,1,30}, {8,8,28,8,8,9,6}, {0,0,17,17,17,19,13},
+        {0,0,17,17,17,10,4}, {0,0,17,17,21,21,10}, {0,0,17,10,4,10,17},
+        {0,17,17,17,15,1,14}, {0,0,31,2,4,8,31}
+    };
+    static constexpr uint8_t note[] = {7,5,7,5,5,27,24};
+    static constexpr uint8_t sound[] = {4,31,10,31,14,10,14}; // 音
+    static constexpr uint8_t music[] = {4,21,14,21,31,14,21}; // 楽
+    static constexpr uint8_t at[] = {14,17,23,21,23,16,14};
+    if (ch == '\x04') return sound;
+    if (ch == '\x05') return music;
+    static constexpr uint8_t left[] = {14,8,8,8,8,8,14};
+    static constexpr uint8_t right[] = {14,2,2,2,2,2,14};
+    if (ch == '[') return left;
+    if (ch == ']') return right;
+    if (ch == '@') return at;
+    if (ch == '\x03')
+        return note;
+    return ch >= 'a' && ch <= 'z' ? lower[ch - 'a'] : osdGlyph(ch);
+}
+
+inline std::string stationTextForFont(const std::string& text) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        const auto c = uint8_t(text[i++]);
+        if (c < 128) {
+            out += c >= 32 ? char(c) : ' ';
+            continue;
+        }
+        const auto start = i - 1;
+        while (i < text.size() && (uint8_t(text[i]) & 0xc0) == 0x80)
+            ++i;
+        const auto symbol = text.substr(start, i - start);
+        if (symbol == "音") out += '\x04';
+        else if (symbol == "楽") out += '\x05';
+        else if (symbol == "·") out += '\x02';
+        else if (symbol == "’" || symbol == "‘") out += '\'';
+        else if (symbol == "“" || symbol == "”") out += '"';
+        else if (symbol == "—" || symbol == "–") out += '-';
+        else out += ' ';
+    }
+    return out;
+}
+
 struct Font {
     int sy = 3;
     int sx256 = 768;
+    bool station = false;
     int colX(int c) const { return (c * sx256 + 128) >> 8; }
     int width(const std::string& t) const { return t.empty() ? 0 : colX(int(t.size()) * 6 - 1); }
     int height() const { return 7 * sy; }
@@ -571,7 +657,7 @@ struct Font {
         for (size_t i = 0; i < t.size(); ++i) {
             if (maxW >= 0 && colX(int(i) * 6) >= maxW)
                 break;
-            const uint8_t* rows = osdGlyph(t[i]);
+            const uint8_t* rows = station ? stationGlyph(t[i]) : osdGlyph(t[i]);
             for (int r = 0; r < 7; ++r)
                 for (int col = 0; col < 5; ++col)
                     if (rows[r] & (0x10 >> col)) {
@@ -632,6 +718,10 @@ inline Rect spelunkrBannerRect(const Layout& L, int pad, int fontH) {
 struct Frame {
     Rect bar, chip, menu, screen, card, lib, caption, reserve, markerBtn, markerCard, scrubThumb, spelunkrBanner,
         spelunkrGuide;
+    Rect synopsis;
+    Font synopsisFont;
+    int synopsisPad = 0, synopsisPitch = 0;
+    std::vector<std::string> synopsisLines, bannerTitleLines;
     Font markerFont;
     Rect toast[2];
     int toasts = 0;
@@ -662,7 +752,7 @@ struct Frame {
             last = std::max(last, r.bottom() - 1);
         };
         add(bar); add(chip); add(menu); add(screen); add(card); add(lib); add(caption); add(reserve);
-        add(markerBtn); add(markerCard); add(scrubThumb); add(spelunkrBanner); add(spelunkrGuide);
+        add(markerBtn); add(markerCard); add(scrubThumb); add(spelunkrBanner); add(synopsis); add(spelunkrGuide);
         for (int i = 0; i < toasts; ++i)
             add(toast[i]);
         if (last < 0) {
@@ -1000,6 +1090,8 @@ inline Rect scrubThumbBox(const Layout& L, const Rect& bar, int64_t seekMs, int6
     return {x, y, tw, th};
 }
 
+inline void planBannerSynopsis(Frame& f, const Layout& L, const UiState::SpelunkrBanner& banner);
+
 inline Frame planFrame(const UiState& s, const Layout& L) {
     Frame f;
     f.font = Font::forLayout(L);
@@ -1018,6 +1110,11 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.screen = L.canvas;
         return f;
     }
+    if (guideField(s)) {
+        f.idleField = true;
+        f.spelunkrGuide = L.safe;
+        return f;
+    }
     // PLAY-PENDING: full-field chevron, no status card, no BUFFERING bar. IDLE (pending
     // false) still falls through and lays out the B2 card. buffering alone is not this path.
     if (s.pending || (s.spelunkr && s.idle && !s.menu.open && !s.library.open)) {
@@ -1025,10 +1122,7 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
 #ifndef MUT_PENDING_KEEPS_CARD
         f.card = {};
 #endif
-        if (s.spelunkrGuide.open) {
-            f.idleField = true;
-            f.spelunkrGuide = L.safe;
-        } else if (s.spelunkrBanner.on) {
+        if (s.spelunkrBanner.on) {
             const int bfh = spelunkrBannerFont(f.font, L.evenLines).height();
             f.spelunkrBanner = spelunkrBannerRect(L, p, bfh);
             // GH#410: after first picture, static is off. Banner-only; no landing field.
@@ -1175,17 +1269,14 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.menu = {L.safe.x + (L.safe.w - w) / 2, top, w, h};
     }
     placeMarker(f, s, L);
-    if (s.spelunkrGuide.open && !s.menu.open) {
-        f.spelunkrGuide = L.safe;
-        f.idleField = true;
-    } else if (s.spelunkrBanner.on && !s.menu.open) {
+    if (s.spelunkrBanner.on && !s.menu.open) {
         const int fh = spelunkrBannerFont(f.font, L.evenLines).height();
         f.spelunkrBanner = spelunkrBannerRect(L, f.pad, fh);
     }
 #ifndef MUT_ADBREAK_NO_CARD
-    if (s.adBreak && s.error == ErrorScreen::None) {
+    if ((s.adBreak || !s.stationText.empty()) && s.error == ErrorScreen::None) {
         // N14/N15: the stand-by card is the whole field; the play bar, captions, markers and the idle card sit
-        // out. Menu, library and the Spelunkr guide stay (FPGA Bug nit on 5f9571b4): they draw over the card.
+        // out. Menu and library draw over the card. The guide owns its own field above.
         f.idleField = true;
         f.bar = {};
         f.reserve = {};
@@ -1194,7 +1285,8 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.scrubThumb = {};
         f.markerBtn = {};
         f.markerCard = {};
-        f.spelunkrBanner = {};
+        if (s.adBreak || s.spelunkrBanner.tuning)
+            f.spelunkrBanner = {};
 #ifdef MUT_ADBREAK_HIDES_MENU   // mutant: the card hides menu, library and guide (N14 behaviour)
         f.menu = {};
         f.lib = {};
@@ -1215,6 +1307,8 @@ inline Frame planFrame(const UiState& s, const Layout& L) {
         f.markerCard = {};
         f.spelunkrBanner = {};
     }
+    if (!f.spelunkrBanner.empty() && !s.spelunkrBanner.description.empty())
+        planBannerSynopsis(f, L, s.spelunkrBanner);
     if (s.bar == Bar::Seeking && !f.bar.empty()) {
         const int anchor = f.caption.empty() ? f.bar.y : std::min(f.bar.y, f.caption.y);
 #ifdef MUT_SCRUB_THUMBS_BOX_WITHOUT_FRAME
@@ -1299,6 +1393,60 @@ inline void drawOutlinedText(Surface& S, const Font& F, int x, int y, const std:
         }
     }
     F.draw(S, x, y, t, kFg);
+}
+
+// Preserve the channel badge as one word during line wrapping. Tabs are
+// private to this layout pass, after stationTextForFont strips controls.
+inline std::string stationCaptionLayout(const std::string& text) {
+    auto out = stationTextForFont(text);
+    for (size_t i = 0; (i = out.find("[CH ", i)) != std::string::npos; ++i) {
+        const auto end = out.find(']', i);
+        if (end == std::string::npos)
+            break;
+        const auto sep = out.find('|', i);
+        if (sep < end) {
+            std::replace(out.begin() + i, out.begin() + end, ' ', '\t');
+            i = end;
+        }
+    }
+    return out;
+}
+
+inline void drawStationLine(Surface& surface, const Font& font, int x, int y, std::string line,
+                            bool video, bool even) {
+    std::replace(line.begin(), line.end(), '\t', ' ');
+    auto at = [&](size_t n) { return x + font.colX(int(n) * 6); };
+    const int edge = even ? 2 : 1;
+    const Rgba border = video ? kFg : Rgba{255, 210, 52, 255};
+    auto box = [&](int l, int t, int r, int b) {
+        surface.fill({l, t, r-l, edge}, border, false);
+        surface.fill({l, b-edge, r-l, edge}, border, false);
+        surface.fill({l, t, edge, b-t}, border, false);
+        surface.fill({r-edge, t, edge, b-t}, border, false);
+    };
+    size_t pos = 0;
+    while (true) {
+        const auto open = line.find("[CH ", pos);
+        if (open == std::string::npos)
+            break;
+        const auto close = line.find(']', open);
+        const auto sep = line.find('|', open);
+        if (close == std::string::npos || sep >= close)
+            break;
+        font.draw(surface, at(pos), y, line.substr(pos, open - pos), kFg);
+        const auto dial = line.substr(open + 1, sep - open - 1);
+        Font num = font;
+        num.sy = std::max(even ? 2 : 1, font.sy / 2);
+        num.sx256 = std::max(256, font.sx256 * 3 / 4);
+        const int cy = evenUp(y + (font.height() - num.height()) / 2, even);
+        const int cx = (at(open + 1) + at(sep) - num.width(dial)) / 2;
+        box(at(open) + 1, y - 3, at(close + 1) - 2, y + font.height() + 3);
+        box(cx - 2, cy - edge - 1, cx + num.width(dial) + 2, cy + num.height() + edge + 1);
+        num.draw(surface, cx, cy, dial, kFg);
+        font.draw(surface, at(sep + 1), y, line.substr(sep + 1, close - sep - 1), kFg);
+        pos = close + 1;
+    }
+    font.draw(surface, at(pos), y, line.substr(pos), kFg);
 }
 
 inline void paintCaption(Surface& S, const UiState& s, const Layout& L, const Frame& f) {
@@ -2345,7 +2493,7 @@ inline int guideEvenCeil(int v, bool even) { return even ? ((v + 1) & ~1) : v; }
 
 // Word-wrap `text` into at most `maxLines` lines that fit inside `maxW` pixels.
 inline std::vector<std::string> wrapGuideLines(const Font& font, const std::string& text, int maxW,
-                                               int maxLines = 2) {
+                                               int maxLines = 2, bool scrollLast = false) {
     std::vector<std::string> out;
     if (text.empty() || maxW <= 0 || maxLines <= 0)
         return out;
@@ -2360,7 +2508,7 @@ inline std::vector<std::string> wrapGuideLines(const Font& font, const std::stri
         if (pos >= text.size())
             break;
         if (static_cast<int>(out.size()) == maxLines - 1) {
-            out.push_back(font.fit(text.substr(pos), maxW));
+            out.push_back(scrollLast ? text.substr(pos) : font.fit(text.substr(pos), maxW));
             break;
         }
         size_t end = pos;
@@ -2409,14 +2557,12 @@ struct SpelunkrGuideGeom {
     Rect featRect;
     Rect colHdrRect;
     Rect gridRect;
-    Rect footerRect;
     Font hdrFont;
     Font featTitleFont;
     Font featMetaFont;
     Font dialFont;
     Font chFont;
     Font showFont;
-    Font footFont;
 };
 
 inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
@@ -2442,12 +2588,11 @@ inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
         g.featMetaFont = guideFontFor(L, 2, 0.90);
         g.dialFont = guideFontFor(L, 3, 0.82);
         g.chFont = guideFontFor(L, 2, 0.90);
-        g.showFont = guideFontFor(L, 3, 0.78);
-        g.footFont = guideFontFor(L, 2, 0.85);
+        g.showFont = guideFontFor(L, 3, 0.60);
         g.featPad = 4;
         g.featGap = 4;
-        g.rowTopPad = 5;
-        g.rowMidGap = 4;
+        g.rowTopPad = 3;
+        g.rowMidGap = 2;
     } else if (!g.is240p) {
         g.hdrFont = guideFontFor(L, 2, 0.82);
         g.featTitleFont = guideFontFor(L, 2, 0.84);
@@ -2455,7 +2600,6 @@ inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
         g.dialFont = guideFontFor(L, 2, 0.80);
         g.chFont = guideFontFor(L, 2, 0.76);
         g.showFont = guideFontFor(L, 2, 0.80);
-        g.footFont = guideFontFor(L, 2, 0.74);
         g.featPad = 4;
         g.featGap = 2;
         g.rowTopPad = 2;
@@ -2467,7 +2611,6 @@ inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
         g.dialFont = guideFontFor(L, 1, 0.90);
         g.chFont = guideFontFor(L, 1, 0.85);
         g.showFont = guideFontFor(L, 1, 0.90);
-        g.footFont = guideFontFor(L, 1, 0.82);
         g.featPad = 1;
         g.featGap = 1;
         g.rowTopPad = 1;
@@ -2479,15 +2622,11 @@ inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
     const int vGap = g.is240p ? 1 : (L.evenLines ? 2 : 4);
 
     const int headerH = guideEvenCeil(g.hdrFont.height() + (g.is240p ? 4 : 10), L.evenLines);
+    // Reserve the Next line even when a 240p title wraps.
     const int featH = guideEvenCeil(
-        g.is240p
-            ? (g.border + g.featPad + g.featMetaFont.height() + g.featGap + g.featTitleFont.height() + g.featGap +
-               g.featTitleFont.height() + g.featGap + g.barH + g.featPad + g.border)
-            : (g.border + g.featPad + g.featMetaFont.height() + g.featGap + g.featTitleFont.height() + g.featGap +
-               g.featTitleFont.height() + g.featGap + g.featMetaFont.height() + g.featGap + g.barH + g.featPad),
-        L.evenLines);
-    const int colHdrH = g.is240p ? 0 : guideEvenCeil(g.chFont.height() + (L.evenLines ? 6 : 8), L.evenLines);
-    const int footerH = guideEvenCeil(g.footFont.height() + (g.is240p ? 3 : 8), L.evenLines);
+        g.border + 2 * g.featPad + 2 * g.featMetaFont.height() + 4 * g.featGap +
+        2 * g.featTitleFont.height() + g.barH + (g.is240p ? g.border : 0), L.evenLines);
+    const int colHdrH = g.is240p ? g.chFont.height() + 3 : guideEvenCeil(g.chFont.height() + (L.evenLines ? 6 : 8), L.evenLines);
 
     int y = inner.y;
     g.headerRect = {inner.x, y, inner.w, headerH};
@@ -2501,15 +2640,13 @@ inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
         g.colHdrRect = {};
     }
 
-    const int footY = guideEvenFloor(inner.bottom() - footerH, L.evenLines);
-    g.footerRect = {inner.x, footY, inner.w, std::max(0, inner.bottom() - footY)};
 
     const int gridTop = y;
-    const int gridBot = std::max(gridTop, g.footerRect.y - vGap);
+    const int gridBot = std::max(gridTop, guideEvenFloor(inner.bottom(), L.evenLines) - vGap);
     const int gridAvailH = std::max(0, gridBot - gridTop);
 
-    const int rowBotPad = g.is240p ? 2 : (g.isHd ? 6 : 4);
-    int rowH = g.rowTopPad + g.chFont.height() + g.rowMidGap + g.showFont.height() + rowBotPad + g.border;
+    const int rowBotPad = g.is240p ? 2 : (g.isHd ? 3 : 4);
+    int rowH = g.rowTopPad + g.dialFont.height() + g.rowMidGap + g.showFont.height() + rowBotPad + g.border;
     rowH = std::max(rowH, kGuideIconSize + (L.evenLines ? 4 : 2) + g.border);
     g.rowH = guideEvenCeil(rowH, L.evenLines);
     g.visibleRows = std::max(1, gridAvailH / std::max(1, g.rowH));
@@ -2518,7 +2655,7 @@ inline SpelunkrGuideGeom planSpelunkrGuide(const Layout& L) {
     // Left CH column holds badge (at inner.x + g.pad) + gap + 4-digit dial + right pad.
     const int wantChW = g.pad + guideIconTextInset() + g.dialFont.width("8888") + g.innerPad;
     const int maxChW = std::max(kGuideIconSize + g.pad * 2, (inner.w * 28) / 100);
-    g.chColW = std::clamp(wantChW, std::min(inner.w, kGuideIconSize + g.pad * 2), maxChW);
+    g.chColW = std::clamp(std::max(wantChW, inner.w / 4), std::min(inner.w, kGuideIconSize + g.pad * 2), maxChW);
     return g;
 }
 
@@ -2538,7 +2675,72 @@ inline std::string formatGuideRemaining(int remainingMin) {
     return std::to_string(remainingMin) + "M LEFT";
 }
 
-inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
+// Use the same rounded edge for adjoining listings. Clip before multiplying.
+inline int guideEdge(int64_t time, int64_t origin, int64_t span, int width) {
+    if (time <= origin || width <= 0)
+        return 0;
+    if (time >= origin + span)
+        return width;
+    return int(((time - origin) * width + span / 2) / span);
+}
+
+// Retain only the visible title strip. A clock tick or newly loaded guide
+// row may repaint the panel without restarting the selected title.
+struct TitleScroll {
+    Rect box{};
+    Font font;
+    Rgba ink{}, background{};
+    std::string identity, text;
+    int64_t now = 0, start = 0;
+    int offset = 0;
+    static constexpr int holdMs = 2000;
+    Surface strip;
+
+    int position(int64_t at) const {
+        const int overflow = font.width(text) - box.w;
+        if (overflow <= 0 || at <= start)
+            return 0;
+        const int speed = font.colX(27); // 4.5 characters per second
+        const int64_t travel = (1000LL * overflow + speed - 1) / speed;
+        const int64_t phase = (at - start) % (2 * holdMs + travel);
+        return int(std::clamp<int64_t>((phase - holdMs) * speed / 1000, 0, overflow));
+    }
+
+    void draw(Surface& dst, int xOffset) {
+        offset = xOffset;
+        strip.reset(box.w, 0, box.h, false);
+        strip.fill({0, 0, box.w, box.h}, background, false);
+        font.draw(strip, -offset, 0, text, ink, box.w + offset);
+        for (int y = 0; y < box.h; ++y)
+            std::memcpy(dst.at(box.x, box.y + y), strip.at(0, y), size_t(box.w) * 4);
+    }
+};
+
+struct TitleScrolls {
+    TitleScroll current, next;
+    bool active() const { return !current.box.empty() || !next.box.empty(); }
+};
+
+inline void drawTitle(Surface& dst, TitleScroll* scroll, const Font& font, int x, int y, int width,
+                      const std::string& text, Rgba ink, const std::string& id) {
+    if (!scroll || width <= 0 || font.width(text) <= width || x < 0 || x + width > int(dst.W) ||
+        y < dst.y0 || y + font.height() > dst.y0 + dst.h) {
+        font.draw(dst, x, y, font.fit(text, width), ink, width);
+        return;
+    }
+    if (scroll->identity != id || scroll->text != text)
+        scroll->start = scroll->now;
+    scroll->identity = id;
+    scroll->text = text;
+    scroll->font = font;
+    scroll->box = {x, y, width, font.height()};
+    scroll->ink = ink;
+    const auto* bg = dst.at(x, y);
+    scroll->background = {bg[2], bg[1], bg[0], bg[3]};
+    scroll->draw(dst, scroll->position(scroll->now));
+}
+
+inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L, TitleScrolls* scroll = nullptr) {
     // Classic 1990s Prevue Channel / Cable TV Guide Royal Blue & Gold palette.
     // Note: warm gold (#F2C638) intentionally differs from pure #FFFF00 used in the S badge.
     const Rgba kGuideBg{0x0B, 0x1D, 0x52, 0xF5};
@@ -2551,15 +2753,22 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
     const Rgba kGuideGold{0xF2, 0xC6, 0x38, 0xFF};
     const Rgba kGuideSelChBg{0xD4, 0xA6, 0x22, 0xFF};
     const Rgba kGuideSelInk{0x08, 0x12, 0x33, 0xFF};
-    const Rgba kGuideSelTrack{0xB5, 0x8B, 0x1A, 0xFF};
     const Rgba kGuideChanName{0x94, 0xD4, 0xFF, 0xFF};
     const Rgba kGuideMuted{0x85, 0xA4, 0xD6, 0xFF};
     const Rgba kGuideTrack{0x1E, 0x3C, 0x82, 0xFF};
 
-    const SpelunkrGuideGeom g = planSpelunkrGuide(L);
+    const auto g = planSpelunkrGuide(L);
     const int n = static_cast<int>(s.spelunkrGuide.rows.size());
     const int room = g.visibleRows;
-
+    const int selected = s.spelunkrGuide.cursor;
+    const GuideTrack* axis = selected >= 0 && selected < n ?
+        s.spelunkrGuide.rows[selected].track.get() : nullptr;
+    const int64_t span = (g.isHd ? 120LL : 60LL) * 60000;
+    const int64_t origin = axis ? axis->originMs : 0;
+    const bool channelFocus = axis && !axis->channelInfo.empty();
+    const bool expanded = axis && !axis->programInfo.empty();
+    const int lineGap = g.is240p ? 1 : g.featGap;
+    const int titlePitch = evenUp(g.featTitleFont.height() + lineGap, L.evenLines);
     int start = s.spelunkrGuide.viewStart;
     if (start < 0)
         start = 0;
@@ -2621,7 +2830,8 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
         int fy = evenUp(g.featRect.y + g.border + g.featPad, L.evenLines);
 
         // Line 1: [badge] CH <dial>  <CHANNEL NAME>    <time left>
-        const std::string remText = formatGuideRemaining(selRow.remainingMin);
+        const std::string remText = axis && !axis->timeRange.empty() ?
+            axis->timeRange : formatGuideRemaining(selRow.remainingMin);
         const int remW = remText.empty() ? 0 : g.featMetaFont.width(remText);
         if (!remText.empty() && remW < fw / 2)
             g.featMetaFont.draw(S, fx + fw - remW, fy, remText, kGuideGold);
@@ -2639,26 +2849,26 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
         g.featMetaFont.draw(S, fx, fy, g.featMetaFont.fit(hdrLine, hdrMaxW), kGuideGold);
         fy = evenUp(fy + g.featMetaFont.height() + g.featGap, L.evenLines);
 
-        // Lines 2-3: Full currently airing show title wrapped cleanly across up to 2 lines
-        const std::string showFull = !selRow.nowTitle.empty()
-                                         ? upper(selRow.nowTitle)
-                                         : (selRow.dial.empty() ? std::string() : std::string("LIVE BROADCAST"));
-        const std::vector<std::string> wrapped = wrapGuideLines(g.featTitleFont, showFull, fw, 2);
-        const int lineGap = g.is240p ? 1 : g.featGap;
-        for (size_t li = 0; li < wrapped.size(); ++li) {
-            g.featTitleFont.draw(S, fx, fy, wrapped[li], kFg, fw);
-            fy = evenUp(fy + g.featTitleFont.height() + lineGap, L.evenLines);
-        }
-        if (wrapped.size() < 2)
-            fy = evenUp(fy + g.featTitleFont.height() + lineGap, L.evenLines);
+        const std::string showFull = !selRow.nowTitle.empty() ? upper(selRow.nowTitle)
+            : (selRow.dial.empty() ? std::string() : std::string("LIVE BROADCAST"));
+        const auto id = "guide/" + selRow.dial + "/" + (axis ? axis->timeRange : "") + "/" + showFull;
+        const auto wrapped = wrapGuideLines(g.featTitleFont, showFull, fw, 2, true);
+        if (!wrapped.empty())
+            g.featTitleFont.draw(S, fx, fy, wrapped.front(), kFg, fw);
+        if (wrapped.size() == 2)
+            drawTitle(S, scroll ? &scroll->current : nullptr, g.featTitleFont, fx, fy + titlePitch,
+                      fw, wrapped.back(), kFg, id);
+        fy += 2 * titlePitch;
 
-        // Line 4: Up Next (or Watch hint if single-item / live)
-        const std::string nextLine =
-            !selRow.nextTitle.empty() ? ("NEXT: " + upper(selRow.nextTitle)) : std::string("PRESS A TO WATCH");
-        const Rgba nextCol = !selRow.nextTitle.empty() ? kGuideChanName : kGuideMuted;
+        // Leave the label stationary while the next program moves.
         const int barY = guideEvenFloor(g.featRect.bottom() - g.border - g.featPad - g.barH, L.evenLines);
-        if (fy + g.featMetaFont.height() <= barY)
-            g.featMetaFont.draw(S, fx, fy, g.featMetaFont.fit(nextLine, fw), nextCol);
+        if (!selRow.nextTitle.empty() && fy + g.featMetaFont.height() <= barY) {
+            const int pw = g.featMetaFont.width("NEXT: ");
+            g.featMetaFont.draw(S, fx, fy, "NEXT:", kGuideChanName, fw);
+            if (pw < fw)
+                drawTitle(S, scroll ? &scroll->next : nullptr, g.featMetaFont, fx + pw, fy,
+                          fw - pw, upper(selRow.nextTitle), kGuideChanName, id);
+        }
 
         // Thin elapsed progress bar along bottom of featured box
         if (selRow.progressPct >= 0 && barY >= g.featRect.y + g.border) {
@@ -2674,7 +2884,29 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
         g.featTitleFont.draw(S, g.featRect.x + g.innerPad, fy, "LOADING LINEUP...", kGuideMuted);
     }
 
-    // 3. Column header strip (480p+ / HD)
+    auto drawDescription = [&](int x, int w, const std::string& text) {
+        const auto& font = g.chFont;
+        const int pad = 2 * g.innerPad;
+        const int width = std::max(0, w - 2 * pad);
+        const int pitch = evenUp(font.height() + (g.is240p ? 2 : 4), L.evenLines);
+        const int y = evenUp(g.gridRect.y + g.rowTopPad, L.evenLines);
+        const int count = (g.gridRect.bottom() - y + pitch - font.height()) / pitch;
+        S.fill({x, g.gridRect.y, w, g.gridRect.h}, kGuideFeatBg, L.evenLines);
+        const auto lines = wrapGuideLines(font, upper(text), width, count);
+        for (size_t i = 0; i < lines.size(); ++i)
+            font.draw(S, x + pad, y + int(i) * pitch, lines[i], kFg, width);
+    };
+    // Keep the selected title and airtime above a full-width synopsis.
+    if (expanded) {
+        const auto& font = g.chFont;
+        S.fill(g.colHdrRect, kGuideColHdrBg, L.evenLines);
+        const int top = evenUp(g.colHdrRect.y + std::max(0, (g.colHdrRect.h - font.height()) / 2), L.evenLines);
+        font.draw(S, g.gridRect.x + 2 * g.innerPad, top, "PROGRAM INFO", kGuideGold, g.gridRect.w);
+        drawDescription(g.gridRect.x, g.gridRect.w, axis->programInfo);
+        return;
+    }
+
+    // Shared local time axis across every row.
     const int progX = g.gridRect.x + g.chColW + g.border;
     const int progW = std::max(0, g.gridRect.right() - progX);
     if (!g.colHdrRect.empty()) {
@@ -2684,8 +2916,32 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
         const int cy =
             evenUp(g.colHdrRect.y + std::max(0, (g.colHdrRect.h - g.border - g.chFont.height()) / 2), L.evenLines);
         g.chFont.draw(S, g.colHdrRect.x + g.pad, cy, "CH", kGuideGold);
-        g.chFont.draw(S, progX + g.innerPad, cy, "CHANNEL / NOW PLAYING", kGuideGold);
+        if (channelFocus) {
+            g.chFont.draw(S, progX + g.innerPad, cy, "ABOUT", kGuideGold);
+        } else if (axis) {
+            const auto step = span / 4;
+            for (int i = 0; i < 4; ++i) {
+                const auto when = origin + i * step;
+                const int left = progX + guideEdge(when, origin, span, progW);
+                const int w = progW / 4 - g.innerPad * 2;
+                S.fill({left, g.colHdrRect.y, g.border, g.colHdrRect.h}, kGuideBorder, false);
+                g.chFont.draw(S, left + g.innerPad, cy, g.chFont.fit(guideTime(when, false), w), kGuideGold);
+            }
+            if (axis->focusMs != axis->nowMs)
+                g.chFont.draw(S, g.colHdrRect.x + g.chColW / 2, cy,
+                              axis->focusMs < axis->nowMs ? "PAST" : "LATER", kGuideChanName, g.chColW / 2);
+        }
     }
+
+    const bool showNow = !channelFocus && axis && axis->nowMs >= origin &&
+                         axis->nowMs < origin + span && progW > 4;
+    const int nowX = showNow ? progX + std::min(progW - 2, guideEdge(axis->nowMs, origin, span, progW)) : -1;
+    const Rgba timeInk{242, 82, 76, 255};
+    // Draw the line under the lettering so it never erases a glyph.
+    auto timeLine = [&](int x, int y, int w, int h) {
+        if (showNow && x <= nowX && nowX < x + w)
+            S.fill({nowX, y, std::min(2, x + w - nowX), h}, timeInk, false);
+    };
 
     // 4. 2-line channel grid rows
     int ry = g.gridRect.y;
@@ -2702,52 +2958,124 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
             const Rect chCell{g.gridRect.x, ry, g.chColW, cellH};
             const Rect progCell{progX, ry, progW, cellH};
 
-            S.fill(chCell, sel ? kGuideSelChBg : kGuideBg, L.evenLines);
+            const bool channelSelected = sel && channelFocus;
+            S.fill(chCell, channelSelected ? kGuideSelChBg : kGuideBg, L.evenLines);
             S.fill({g.gridRect.x + g.chColW, ry, g.border, cellH}, kGuideBorder, false);
-            S.fill(progCell, sel ? kGuideGold : ((idx & 1) ? kGuideRowOddBg : kGuideRowEvenBg), L.evenLines);
-
-            // Badge + channel dial in left CH cell
-            const bool hasBadge = guideIconPixels(row.source) != nullptr;
-            if (hasBadge) {
-                const int badgeH = guideIconDrawHeight(chCell.h, L.evenLines);
-                const int iy = guideIconDrawY(chCell.y, chCell.h, badgeH, L.evenLines);
-                blitGuideIcon(S, iconX, iy, row.source, chCell, badgeH);
+            const auto rowBg = (idx & 1) ? kGuideRowOddBg : kGuideRowEvenBg;
+            const bool badge = guideIconPixels(row.source) != nullptr;
+            if (badge) {
+                const int h = guideIconDrawHeight(chCell.h, L.evenLines);
+                blitGuideIcon(S, iconX, guideIconDrawY(ry, cellH, h, L.evenLines), row.source, chCell, h);
             }
-            const int dialX = hasBadge ? (iconX + guideIconTextInset()) : iconX;
-            const int dialY = evenUp(chCell.y + std::max(0, (chCell.h - g.dialFont.height()) / 2), L.evenLines);
-            const int dialMaxW = std::max(0, chCell.right() - g.pad - dialX);
-            const Rgba dialCol = sel ? kGuideSelInk : kGuideGold;
-            g.dialFont.draw(S, dialX, dialY, g.dialFont.fit(row.dial, dialMaxW), dialCol);
-
-            // Right Program Cell: Line 1 = Channel Name (+ time left on selected), Line 2 = Full Show Title
-            const int px = progCell.x + g.innerPad;
-            const int pw = std::max(0, progCell.w - 2 * g.innerPad);
-            const int y1 = evenUp(progCell.y + g.rowTopPad, L.evenLines);
-            const int y2 = evenUp(y1 + g.chFont.height() + g.rowMidGap, L.evenLines);
-
-            const std::string remStr = sel ? formatGuideRemaining(row.remainingMin) : std::string();
-            const int remW = remStr.empty() ? 0 : g.chFont.width(remStr);
-            if (!remStr.empty() && remW < pw / 2)
-                g.chFont.draw(S, px + pw - remW, y1, remStr, kGuideSelInk);
-            const int chNameMaxW = std::max(0, pw - (remW > 0 ? remW + g.innerPad : 0));
-            g.chFont.draw(S, px, y1, g.chFont.fit(upper(row.channelName), chNameMaxW),
-                          sel ? kGuideSelInk : kGuideChanName);
-
-            const std::string showLine = !row.nowTitle.empty() ? upper(row.nowTitle) : std::string("LIVE STREAM");
-            const Rgba showCol = sel ? kGuideSelInk : (!row.nowTitle.empty() ? kFg : kGuideMuted);
-            g.showFont.draw(S, px, y2, g.showFont.fit(showLine, pw), showCol);
-
-            // Subtle progress bar tucked along the bottom of the selected row
-            if (sel && row.progressPct >= 0) {
-                const int pBarH = g.is240p ? 2 : (L.evenLines ? 2 : 3);
-                const int pBarY = guideEvenFloor(progCell.bottom() - pBarH - (g.is240p ? 1 : 2), L.evenLines);
-                if (pBarY >= y2 + g.showFont.height()) {
-                    S.fill({px, pBarY, pw, pBarH}, kGuideSelTrack, L.evenLines);
-                    const int fillW = (pw * std::clamp(row.progressPct, 0, 100)) / 100;
-                    if (fillW > 0)
-                        S.fill({px, pBarY, fillW, pBarH}, kGuideSelInk, L.evenLines);
+            const int labelX = iconX + (badge ? guideIconTextInset() : 0);
+            const int labelW = std::max(0, chCell.right() - labelX - g.pad);
+            const int top = evenUp(ry + g.rowTopPad, L.evenLines);
+            const int bottom = evenUp(top + g.dialFont.height() + g.rowMidGap, L.evenLines);
+            g.dialFont.draw(S, labelX, top, row.dial, channelSelected ? kGuideSelInk : kGuideGold, labelW);
+            if (row.track && row.track->rewind) {
+                // Spelunkr's cassette marks recordings made off-air. Keep
+                // the icon alone if the entire word won't fit beside the dial.
+                const int left = labelX + g.dialFont.width(row.dial) + g.innerPad;
+                const int right = labelX + labelW;
+                const int sx = std::max(1, g.chFont.colX(1)), sy = g.chFont.sy;
+                const int width = g.chFont.width("REWIND");
+                const bool word = right - left >= width + 13 * sx;
+                const int x = right - (word ? width + 13 * sx : 10 * sx);
+                const int y = evenUp(top + g.dialFont.height() - g.chFont.height(), L.evenLines);
+                const Rgba ink = channelSelected ? kGuideSelInk : Rgba{0xA8, 0xA8, 0xFF, 255};
+                if (x >= left) {
+                    const Rgba cut = channelSelected ? kGuideSelChBg : kGuideColHdrBg;
+                    S.fill({x, y, 10 * sx, 7 * sy}, ink, false);
+                    S.fill({x + sx, y, 8 * sx, sy}, cut, false);
+                    for (int reel : {2, 6})
+                        S.fill({x + reel * sx, y + 3 * sy, 2 * sx, 2 * sy}, cut, false);
+                    if (word)
+                        g.chFont.draw(S, right - width, y, "REWIND", ink, width);
                 }
             }
+            g.chFont.draw(S, labelX, bottom, g.chFont.fit(upper(row.channelName), labelW),
+                          channelSelected ? kGuideSelInk : kGuideChanName, labelW);
+
+            if (channelFocus) {
+                S.fill({chCell.x, ry + cellH, chCell.w, g.border}, kGuideBorder, false);
+                ry += g.rowH;
+                continue;
+            }
+            // Leave real station breaks as dark gaps. Narrow cells never
+            // push their neighbours out of alignment to make room for text.
+            S.fill(progCell, kGuideColHdrBg, L.evenLines);
+            timeLine(progX, ry, progW, cellH);
+            const int arrowW = g.isHd ? 12 : 8;
+            auto playArrow = [&](int x, int center, bool gold) {
+                const int step = g.is240p ? 1 : 2;
+                const int mid = evenUp(center - step / 2, L.evenLines);
+                const auto green = gold ? Rgba{0, 93, 53, 255} : Rgba{83, 248, 154, 255};
+                for (int j = -3; j <= 3; ++j)
+                    S.fill({x, mid + j * step, arrowW - std::abs(j) * (arrowW / 4), step}, green, false);
+            };
+            bool markPlaying = row.track && row.track->playing;
+            auto tile = [&](int left, int right, const std::string& title, bool highlighted, bool live = false) {
+                const int w = right - left - g.border;
+                if (w <= 0 && highlighted && right >= left && left < progX + progW) {
+                    S.fill({left, ry, std::min(2, progX + progW - left), cellH}, kGuideGold, L.evenLines);
+                    return;
+                }
+                if (w <= 0)
+                    return;
+                S.fill({left, ry, w, cellH}, highlighted ? kGuideGold : rowBg, L.evenLines);
+                timeLine(left, ry, w, cellH);
+                if (live && markPlaying && w >= arrowW + 3 * g.innerPad) {
+                    playArrow(left + g.innerPad, ry + cellH / 2, highlighted);
+                    left += arrowW + g.innerPad;
+                    markPlaying = false;
+                }
+                const int avail = right - left - g.border - 2 * g.innerPad;
+                if (avail < g.showFont.width("ABCD"))
+                    return;
+                auto lines = wrapGuideLines(g.showFont, upper(title), avail, 2);
+                const int y = lines.size() > 1 ? top : evenUp(ry + (cellH - g.showFont.height()) / 2, L.evenLines);
+                for (size_t j = 0; j < lines.size(); ++j)
+                    g.showFont.draw(S, left + g.innerPad, j ? bottom : y, lines[j],
+                                    highlighted ? kGuideSelInk : kFg, avail);
+            };
+            if (axis && row.track && row.track->coverageEndMs) {
+                for (const auto& cell : row.track->cells) {
+                    const int left = progX + guideEdge(cell.startMs, origin, span, progW);
+                    const int right = progX + guideEdge(cell.endMs, origin, span, progW);
+                    const bool active = cell.startMs <= axis->focusMs && axis->focusMs < cell.endMs;
+                    tile(left, right, cell.title, sel && active,
+                         cell.startMs <= axis->nowMs && axis->nowMs < cell.endMs);
+                }
+                if (sel && row.track->breakEndMs > row.track->breakStartMs) {
+                    const int x = guideEdge(row.track->breakStartMs, origin, span, progW);
+                    const int end = guideEdge(row.track->breakEndMs, origin, span, progW);
+                    const int w = std::min(progW, std::max(4, end - x));
+                    const int left = progX + std::min(x, progW - w);
+                    S.fill({left, ry, w, cellH}, kGuideGold, L.evenLines);
+                    // Keep the outline intact even when the live line is at
+                    // an edge. Tiny gaps stay solid at CRT resolutions.
+                    const int inset = g.border;
+                    const int inside = w - 2 * inset;
+                    if (inside >= 4) {
+                        const int ix = left + inset, iy = ry + inset, ih = cellH - 2 * inset;
+                        S.fill({ix, iy, inside, ih}, kGuideColHdrBg, L.evenLines);
+                        timeLine(ix, iy, inside, ih);
+                        if (inside >= g.showFont.width("BREAK") + 2 * g.innerPad) {
+                            const int y = evenUp(ry + (cellH - g.showFont.height()) / 2, L.evenLines);
+                            g.showFont.draw(S, ix + g.innerPad, y, "BREAK", kGuideGold, inside - 2 * g.innerPad);
+                        }
+                    }
+                }
+                if (row.track->coverageEndMs < origin + span) {
+                    const int end = progX + guideEdge(row.track->coverageEndMs, origin, span, progW);
+                    tile(end, progX + progW, "No listing", sel && axis->focusMs >= row.track->coverageEndMs);
+                }
+            } else {
+                tile(progX, progX + progW, row.nowTitle.empty() ? "Live stream" : row.nowTitle, sel, true);
+            }
+            // Breaks, very short cells and an off-screen live program.
+            if (markPlaying)
+                playArrow(chCell.right() - g.pad - arrowW, top + g.dialFont.height() / 2, false);
         } else {
             // Backward-compatible fallback for legacy single-string rows (e.g. unit tests)
             S.fill(fullRowR, sel ? kGuideGold : kGuideBg, L.evenLines);
@@ -2771,23 +3099,82 @@ inline void paintSpelunkrGuide(Surface& S, const UiState& s, const Layout& L) {
         ry += g.rowH;
     }
 
-    // 5. Footer legend bar
-    if (!g.footerRect.empty()) {
-        S.fill(g.footerRect, kGuideColHdrBg, L.evenLines);
-        S.fill({g.footerRect.x, g.footerRect.y, g.footerRect.w, g.border}, kGuideBorder, false);
-        const std::string hint = g.is240p ? "U/D MOVE  L/R PAGE  A WATCH  B CLOSE"
-                                          : "UP/DN: MOVE   LEFT/RIGHT: PAGE   A: WATCH   B: CLOSE";
-        const int fw = g.footerRect.w - 2 * g.innerPad;
-        const std::string fitHint = g.footFont.fit(hint, std::max(0, fw));
-        const int fy =
-            evenUp(g.footerRect.y + g.border + std::max(0, (g.footerRect.h - g.border - g.footFont.height()) / 2),
-                   L.evenLines);
-        const int fx = g.footerRect.x + std::max(g.innerPad, (g.footerRect.w - g.footFont.width(fitHint)) / 2);
-        g.footFont.draw(S, fx, fy, fitHint, kGuideMuted);
+    if (channelFocus) {
+        drawDescription(progX, progW, axis->channelInfo);
+    } else if (showNow) {
+        const int x = nowX;
+        const int h = g.is240p ? 2 : 4;
+        S.fill({x - 2, g.gridRect.y - h, 6, h}, timeInk, false);
+        for (int y = g.gridRect.y + g.rowH; y <= ry; y += g.rowH)
+            S.fill({x, y - g.border, 2, g.border}, timeInk, false);
     }
 }
 
-inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, const Frame& f) {
+struct BannerMetrics {
+    Font header, title, sub, dial, tag;
+    int channelWidth, titleWidth, pitch;
+};
+
+inline BannerMetrics bannerMetrics(const Layout& L, int width, int remainingMin) {
+    const bool is240p = L.H <= 288, isHd = L.H >= 700;
+    const int border = is240p ? 1 : 2;
+    const int padX = is240p ? 4 : (isHd ? 10 : 7);
+    const int contentW = width - 2 * border;
+    // Typography per resolution tier (strictly even sy on interlaced rasters).
+    Font hdrFont, titleFont, subFont, dialFont, chTagFont;
+    if (isHd) {
+        hdrFont = guideFontFor(L, 2, 0.92);
+        titleFont = guideFontFor(L, 3, 0.84);
+        subFont = guideFontFor(L, 2, 0.90);
+        dialFont = guideFontFor(L, 4, 0.92);
+        chTagFont = guideFontFor(L, 2, 0.85);
+    } else if (!is240p) {
+        hdrFont = guideFontFor(L, 2, 0.86);
+        titleFont = guideFontFor(L, 2, 0.90);
+        subFont = guideFontFor(L, 2, 0.82);
+        dialFont = guideFontFor(L, 4, 0.78);
+        chTagFont = guideFontFor(L, 2, 0.78);
+    } else {
+        hdrFont = guideFontFor(L, 1, 0.86);
+        titleFont = guideFontFor(L, 1, 0.92);
+        subFont = guideFontFor(L, 1, 0.84);
+        dialFont = guideFontFor(L, 2, 0.86);
+        chTagFont = guideFontFor(L, 1, 0.84);
+    }
+
+    const int minChW = is240p ? 56 : (isHd ? 132 : 96);
+    const int maxChW = std::max(minChW, (contentW * 24) / 100);
+    const int wantChW = std::max(minChW, dialFont.width("8888") + 2 * padX);
+    const int chW = std::clamp(wantChW, std::min(contentW / 3, minChW), std::min(contentW / 2, maxChW));
+
+    const int textW = std::max(0, contentW - chW - border - 2 * padX);
+    const int rw = subFont.width(formatGuideRemaining(remainingMin));
+    const int reserve = rw && textW > rw + 40 ? rw + (is240p ? 5 : 12) : 0;
+    const int pitch = evenUp(titleFont.height() + (is240p ? 2 : (isHd ? 8 : 4)), L.evenLines);
+    return {hdrFont, titleFont, subFont, dialFont, chTagFont, chW, textW - reserve, pitch};
+}
+
+// Extend the normal banner by just the lines needed for this listing.
+inline void planBannerSynopsis(Frame& f, const Layout& L, const UiState::SpelunkrBanner& banner) {
+    auto& box = f.spelunkrBanner;
+    const auto g = planSpelunkrGuide(L);
+    f.synopsisFont = g.chFont;
+    f.synopsisPad = evenUp(2 * g.innerPad, L.evenLines);
+    f.synopsisPitch = evenUp(f.synopsisFont.height() + (g.is240p ? 2 : 4), L.evenLines);
+    int room = L.safe.bottom() - box.bottom() - 2 * f.synopsisPad;
+    const auto metrics = bannerMetrics(L, box.w, banner.remainingMin);
+    const int extra = room >= f.synopsisPitch + metrics.pitch ? 1 : 0;
+    f.bannerTitleLines = wrapGuideLines(metrics.title, upper(banner.title), metrics.titleWidth, 1 + extra, true);
+    const int grow = std::max(0, int(f.bannerTitleLines.size()) - 1) * metrics.pitch;
+    box.h += grow;
+    room -= grow;
+    f.synopsisLines = wrapGuideLines(f.synopsisFont, upper(banner.description), box.w - 2 * f.synopsisPad,
+                                     room / f.synopsisPitch);
+    if (!f.synopsisLines.empty())
+        f.synopsis = {box.x, box.bottom(), box.w, 2 * f.synopsisPad + int(f.synopsisLines.size()) * f.synopsisPitch};
+}
+
+inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, const Frame& f, TitleScrolls* scroll = nullptr) {
     const Rect box = f.spelunkrBanner;
     if (box.empty() || !s.spelunkrBanner.on || s.spelunkrBanner.alpha == 0)
         return;
@@ -2833,27 +3220,8 @@ inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, c
     if (contentW < 16 || contentH < 12)
         return;
 
-    // Typography per resolution tier (strictly even sy on interlaced rasters).
-    Font hdrFont, titleFont, subFont, dialFont, chTagFont;
-    if (isHd) {
-        hdrFont = guideFontFor(L, 2, 0.92);
-        titleFont = guideFontFor(L, 3, 0.84);
-        subFont = guideFontFor(L, 2, 0.90);
-        dialFont = guideFontFor(L, 4, 0.92);
-        chTagFont = guideFontFor(L, 2, 0.85);
-    } else if (!is240p) {
-        hdrFont = guideFontFor(L, 2, 0.86);
-        titleFont = guideFontFor(L, 2, 0.90);
-        subFont = guideFontFor(L, 2, 0.82);
-        dialFont = guideFontFor(L, 4, 0.78);
-        chTagFont = guideFontFor(L, 2, 0.78);
-    } else {
-        hdrFont = guideFontFor(L, 1, 0.86);
-        titleFont = guideFontFor(L, 1, 0.92);
-        subFont = guideFontFor(L, 1, 0.84);
-        dialFont = guideFontFor(L, 2, 0.86);
-        chTagFont = guideFontFor(L, 1, 0.84);
-    }
+    const auto metrics = bannerMetrics(L, box.w, s.spelunkrBanner.remainingMin);
+    const auto& [hdrFont, titleFont, subFont, dialFont, chTagFont, chW, line1Budget, pitch] = metrics;
 
     // Extract bare channel digits when dial starts with "CH " for the bold retro channel plate.
     std::string dialNum = upper(s.spelunkrBanner.dial);
@@ -2864,11 +3232,6 @@ inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, c
         dialNum.erase(0, 2);
     if (dialNum.empty())
         dialNum = "--";
-
-    const int minChW = is240p ? 56 : (isHd ? 132 : 96);
-    const int maxChW = std::max(minChW, (contentW * 24) / 100);
-    const int wantChW = std::max(minChW, dialFont.width("8888") + 2 * padX);
-    const int chW = std::clamp(wantChW, std::min(contentW / 3, minChW), std::min(contentW / 2, maxChW));
 
     const int hdrH = guideEvenCeil(hdrFont.height() + (is240p ? 4 : (isHd ? 12 : 6)), L.evenLines);
     const Rect chBox{contentX, contentY, chW, contentH};
@@ -3004,47 +3367,43 @@ inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, c
 
     // Right-aligned remaining time on the NOW line (e.g. "24M LEFT").
     const std::string remStr = formatGuideRemaining(s.spelunkrBanner.remainingMin);
-    int line1Budget = textW;
     if (!remStr.empty() && textW > subFont.width(remStr) + 40) {
         const int rw = subFont.width(remStr);
         const int remY = evenUp(line1Y + std::max(0, (titleFont.height() - subFont.height()) / 2), L.evenLines);
         subFont.draw(S, body.right() - padX - rw, remY, remStr, kGold);
-        line1Budget = std::max(0, textW - rw - (is240p ? 5 : 12));
     }
 
     const std::string rawTitle = upper(s.spelunkrBanner.title);
     const std::string rawNext = upper(s.spelunkrBanner.nextTitle);
-    const int line2Y = evenUp(line1Y + titleFont.height() + (is240p ? 2 : (isHd ? 8 : 4)), L.evenLines);
+    const int line2Y = line1Y + pitch * std::max(1, int(f.bannerTitleLines.size()));
     const int barY = guideEvenFloor(body.bottom() - barH - (is240p ? 2 : (isHd ? 6 : 4)), L.evenLines);
     const bool line2Fits = (line2Y + subFont.height() <= barY - (is240p ? 1 : 2));
 
-    if (!rawNext.empty()) {
-        // Dedicated NOW line + dedicated UP NEXT line.
-        const std::string nowDisp = !rawTitle.empty() ? rawTitle : (s.spelunkrBanner.tuning ? "TUNING CHANNEL..." : chanName);
-        titleFont.draw(S, textX, line1Y, titleFont.fit(nowDisp, line1Budget), kWhite);
-        if (line2Fits) {
-            const std::string prefix = is240p ? "NEXT: " : "UP NEXT: ";
-            const int pw = subFont.width(prefix);
-            if (pw < textW) {
-                subFont.draw(S, textX, line2Y, prefix, kGold);
-                subFont.draw(S, textX + pw, line2Y, subFont.fit(rawNext, textW - pw), kChanName);
-            }
-        }
+    // The brief banner fades before a scroll would be readable.
+    if (f.synopsis.empty())
+        scroll = nullptr;
+    const auto id = "banner/" + s.spelunkrBanner.dial + "/" + rawTitle;
+    if (!f.bannerTitleLines.empty()) {
+        titleFont.draw(S, textX, line1Y, f.bannerTitleLines.front(), kWhite, line1Budget);
+        if (f.bannerTitleLines.size() == 2)
+            drawTitle(S, scroll ? &scroll->current : nullptr, titleFont, textX, line1Y + pitch,
+                      line1Budget, f.bannerTitleLines.back(), kWhite, id);
     } else if (!rawTitle.empty()) {
-        // No UP NEXT available: word-wrap long show titles / status notices across up to 2 lines!
-        if (line2Fits && titleFont.width(rawTitle) > line1Budget) {
-            const auto lines = wrapGuideLines(titleFont, rawTitle, line1Budget, 2);
-            if (!lines.empty())
-                titleFont.draw(S, textX, line1Y, titleFont.fit(lines[0], line1Budget), kWhite);
-            if (lines.size() > 1)
-                subFont.draw(S, textX, line2Y, subFont.fit(lines[1], textW), kWhite);
-        } else {
-            titleFont.draw(S, textX, line1Y, titleFont.fit(rawTitle, line1Budget), kWhite);
-            if (line2Fits && s.spelunkrBanner.tuning)
-                subFont.draw(S, textX, line2Y, subFont.fit("TUNING CHANNEL...", textW), kMuted);
+        titleFont.draw(S, textX, line1Y, titleFont.fit(rawTitle, line1Budget), kWhite);
+    } else if (s.spelunkrBanner.tuning || !rawNext.empty()) {
+        titleFont.draw(S, textX, line1Y, titleFont.fit(s.spelunkrBanner.tuning ? "TUNING CHANNEL..." : chanName,
+                                                        line1Budget), kMuted);
+    }
+    if (line2Fits && !rawNext.empty()) {
+        const std::string prefix = is240p ? "NEXT: " : "UP NEXT: ";
+        const int pw = subFont.width(prefix);
+        if (pw < textW) {
+            subFont.draw(S, textX, line2Y, prefix, kGold);
+            drawTitle(S, scroll ? &scroll->next : nullptr, subFont, textX + pw, line2Y,
+                      textW - pw, rawNext, kChanName, id);
         }
-    } else if (s.spelunkrBanner.tuning) {
-        titleFont.draw(S, textX, line1Y, titleFont.fit("TUNING CHANNEL...", line1Budget), kMuted);
+    } else if (line2Fits && !rawTitle.empty() && s.spelunkrBanner.tuning) {
+        subFont.draw(S, textX, line2Y, subFont.fit("TUNING CHANNEL...", textW), kMuted);
     }
 
     // 3. Bottom Gold Progress Bar (elapsed show progress + crisp white leading playhead pip).
@@ -3066,6 +3425,18 @@ inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, c
         }
     }
 
+    if (!f.synopsis.empty()) {
+        const auto& panel = f.synopsis;
+        S.erase(panel);
+        S.fill(panel, kBorder, L.evenLines);
+        S.fill({panel.x + border, panel.y, panel.w - 2 * border, panel.h - border}, kOuterBg, L.evenLines);
+        int y = panel.y + f.synopsisPad;
+        for (const auto& line : f.synopsisLines) {
+            f.synopsisFont.draw(S, panel.x + f.synopsisPad, y, line, kWhite, panel.w - 2 * f.synopsisPad);
+            y += f.synopsisPitch;
+        }
+    }
+
     // Unified broadcast fade pass: scales every pixel in the banner smoothly with alpha.
     if (alpha < 255) {
         const Rect clip = intersect(box, {0, S.y0, int(S.W), S.h});
@@ -3078,19 +3449,65 @@ inline void paintSpelunkrBanner(Surface& S, const UiState& s, const Layout& L, c
     }
 }
 
-inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f) {
+inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f, TitleScrolls* scroll = nullptr) {
+    if (scroll)
+        scroll->current.box = scroll->next.box = {};
     int first, last;
     f.band(L, first, last);
     S.reset(L.W, std::max(0, first), last < 0 ? 0 : last - first + 1, L.evenLines);
     if (last < 0)
         return;
-    if (f.idleField && s.adBreak && !s.overscan.open) {
-        paintAdBreakCard(S, L);   // the field; menu / library / guide are painted over it below
+    if (!f.spelunkrGuide.empty()) {
+        S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
+        paintSpelunkrGuide(S, s, L, scroll);
+        return;
+    }
+    if (f.idleField && !s.stationText.empty() && !s.overscan.open) {
+        // The Program menu is composited over this field below.
+        if (!s.stationVideo)
+            S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
+        Font font = f.font;
+        font.station = true;
+        if (L.H <= 288)
+            font.sy = 2;
+        const auto& safe = L.safe;
+        const int center = safe.y + safe.h / 2;
+        Font small = inPlayFont(font, L.evenLines);
+        small.sx256 = std::max(256, std::min(small.sx256, safe.w * 256 / (6 * 62)));
+        if (L.H <= 288 && !L.evenLines)
+            small.sy = 1;
+        const int footerStep = small.height() + 4;
+        const int indent = small.colX(10);
+        const auto credit = wrapGuideLines(small, stationTextForFont(s.stationCredit), safe.w - indent, 2);
+        const int bottom = safe.y + safe.h - int(credit.size()) * footerStep;
+        const auto text = stationCaptionLayout(s.stationText);
+        font.sx256 = std::max(256, std::min(font.sx256, safe.w * 256 / (6 * 43)));
+        const int step = font.height() + 6;
+        const int top = f.spelunkrBanner.empty() ? safe.y : f.spelunkrBanner.bottom() + 4;
+        const auto lines = wrapGuideLines(font, text, safe.w, std::max(1, (bottom - top) / step));
+        int y = std::max(top, std::min(center - int(lines.size()) * step / 2, bottom - int(lines.size()) * step));
+        for (const auto& line : lines) {
+            const int x = safe.x + (safe.w - font.width(line)) / 2;
+            if (s.stationVideo && line != " ")
+                S.fill({x - 4, y - 4, font.width(line) + 8, font.height() + 8}, Rgba{0, 0, 0, 175}, false);
+            drawStationLine(S, font, x, evenUp(y, L.evenLines), line, s.stationVideo, L.evenLines);
+            y += step;
+        }
+        if (!credit.empty()) {
+            y = bottom;
+            if (s.stationVideo)
+                S.fill({safe.x - 4, y - 2, safe.w + 8, int(credit.size()) * footerStep + 4},
+                       Rgba{0, 0, 0, 175}, false);
+            small.draw(S, safe.x, evenUp(y, L.evenLines), "\x03", Rgba{255, 233, 44, 255});
+            for (const auto& line : credit) {
+                small.draw(S, safe.x + indent, evenUp(y, L.evenLines), line, kFg);
+                y += footerStep;
+            }
+        }
+    } else if (f.idleField && s.adBreak && !s.overscan.open) {
+        paintAdBreakCard(S, L);   // the field; menu / library are painted over it below
     } else if (f.idleField && s.airplayAudio.active && !s.overscan.open && s.error == ErrorScreen::None) {
         paintAirplayNowPlaying(S, s, L);   // full-screen AirPlay Now Playing; menu / library / toasts paint over it
-    } else if (f.idleField && !f.spelunkrGuide.empty()) {
-        // Fast solid-black border behind the opaque Live TV guide (skip hidden idle/chevron paint).
-        S.fill({0, S.y0, int(S.W), S.h}, Rgba{0, 0, 0, 255}, false);
     } else if (f.idleField) {
 #ifdef MUT_F3_IDLE_BG_NOT_BLACK
         if (f.lib.empty())
@@ -3162,10 +3579,8 @@ inline void paint(Surface& S, const UiState& s, const Layout& L, const Frame& f)
     }
     if (!f.menu.empty())
         paintMenu(S, s, f);
-    if (!f.spelunkrGuide.empty()) {
-        paintSpelunkrGuide(S, s, L);
-    } else if (!f.spelunkrBanner.empty() && s.spelunkrBanner.on) {
-        paintSpelunkrBanner(S, s, L, f);
+    if (!f.spelunkrBanner.empty() && s.spelunkrBanner.on) {
+        paintSpelunkrBanner(S, s, L, f, scroll);
     }
 }
 
