@@ -42,17 +42,21 @@ int main() {
     checkInterlacing(true, true);
     checkInterlacing(false, true);
     checkInterlacing(true, false);
-    // Adult Swim Block (May 2004), dial 54. A cold open timed out
-    // after 17.6 MB of a 25.9 MB index despite sustained progress.
-    using misterplex::spelunkr::largeHeaderExtension;
-    constexpr int64_t moov = 25894412;
-    assert(largeHeaderExtension(2, moov, 11000000, 17577987));
-    assert(largeHeaderExtension(3, moov, 17577987, 24200000));
-    assert(!largeHeaderExtension(4, moov, 24200000, moov));
-    assert(!largeHeaderExtension(2, moov, 17577987, 17577987));
-    assert(!largeHeaderExtension(2, moov, 17577987, 17577988));
-    assert(!largeHeaderExtension(2, moov, 0, 17577987));
-    assert(!largeHeaderExtension(2, moov, moov, moov + 1024));
+    // Toonertia (53): only 12.6 MB of a 22.1 MB index after three windows.
+    // A slow but advancing read should finish even without a size estimate.
+    using misterplex::spelunkr::scheduledHeaderProgress;
+    int64_t previous = 0;
+    for (int64_t bytes : {3100000, 7800000, 12597531, 15400000, 18000000, 20900000, 22097364}) {
+        assert(scheduledHeaderProgress(previous, bytes, 90000));
+        assert(!scheduledHeaderProgress(bytes, bytes, 90000));
+        previous = bytes;
+    }
+    assert(!scheduledHeaderProgress(0, 0, 90000));
+    assert(!scheduledHeaderProgress(previous, 1024, 90000));
+    assert(!scheduledHeaderProgress(11000000, 17577987, 0));
+    assert(!scheduledHeaderProgress(11000000, 17577987, -1));
+    assert(scheduledHeaderProgress(0, 1024, 1)); // new attempt
+    assert(!misterplex::spelunkr::mayRestartZapWindow(2)); // ordinary reopen
     PlaybackWindow w;
     const int64_t base = 610000000;
     const int64_t cap = PlaybackWindow::capacity;
