@@ -2,6 +2,91 @@
 #include <cassert>
 #include <cstdio>
 using namespace misterplex::owenb_osd;
+static void testLongTitles(const Layout& layout) {
+    const std::string title = std::string(120, 'W') + " AND " + std::string(118, 'M') + " END";
+    UiState ui;
+    auto& guide = ui.spelunkrGuide;
+    guide.open = true;
+    guide.cursor = 0;
+    guide.rows.resize(1);
+    auto& row = guide.rows.front();
+    row.dial = "52";
+    row.nowTitle = title;
+    auto track = std::make_shared<GuideTrack>();
+    track->timeRange = "7:00 - 8:00";
+    row.track = track;
+    Surface canvas;
+    TitleScrolls titles;
+    auto& scroll = titles.current;
+    auto& next = titles.next;
+    row.nextTitle = title + " NEXT";
+    auto render = [&](int64_t now) {
+        scroll.now = next.now = now;
+        paint(canvas, ui, layout, planFrame(ui, layout), &titles);
+    };
+    render(100);
+    assert(!scroll.box.empty() && scroll.offset == 0);
+    assert(!next.box.empty() && next.box.y >= scroll.box.bottom());
+    assert(scroll.position(2100) == 0 && next.position(2100) == 0);
+    const auto before = canvas.px;
+    render(3100);
+    assert(scroll.offset == scroll.font.colX(27) && canvas.px != before);
+    assert(next.offset > 0);
+    const auto grid = planSpelunkrGuide(layout).gridRect;
+    assert(scroll.box.bottom() <= grid.y);
+    assert(std::equal(before.begin() + (grid.y - canvas.y0) * canvas.W * 4, before.end(),
+                      canvas.at(0, grid.y)));
+    const int end = scroll.font.width(scroll.text) - scroll.box.w;
+    const int speed = scroll.font.colX(27);
+    const int travel = (1000 * end + speed - 1) / speed;
+    assert(scroll.position(2100 + travel + 1999) == end);
+    assert(scroll.position(2100 + travel + 2000) == 0);
+    track->timeRange = "8:00 - 9:00";
+    render(3200);
+    assert(scroll.offset == 0 && scroll.start == 3200);
+    track->programInfo = "SYNOPSIS";
+    render(3300);
+    assert(titles.active() && next.offset == 0);
+    guide.open = false;
+    auto& banner = ui.spelunkrBanner;
+    banner.on = true;
+    banner.dial = "CH 52";
+    banner.title = title;
+    banner.nextTitle = title + " NEXT";
+    banner.remainingMin = 25;
+    render(4000);
+    assert(!titles.active());
+    const auto initialBanner = canvas.px;
+    render(5000);
+    assert(!titles.active() && canvas.px == initialBanner);
+    banner.description = "SYNOPSIS";
+    const auto expanded = planFrame(ui, layout);
+    assert(expanded.bannerTitleLines.size() == 2);
+    std::string joined;
+    for (const auto& line : expanded.bannerTitleLines)
+        joined += line;
+    assert(joined.find("END") != std::string::npos);
+    assert(expanded.synopsis.bottom() <= layout.safe.bottom());
+    render(5100);
+    assert(!scroll.box.empty() && !next.box.empty());
+    assert(scroll.box.bottom() <= next.box.y && next.box.bottom() <= expanded.synopsis.y);
+    const auto staticText = canvas.px;
+    render(8100);
+    assert(scroll.offset > 0 && next.offset > 0);
+    const size_t from = size_t(expanded.synopsis.y - canvas.y0) * canvas.W * 4;
+    assert(std::equal(staticText.begin() + from, staticText.end(), canvas.px.begin() + from));
+    banner.title = "SHORT";
+    render(8200);
+    assert(scroll.box.empty() && !next.box.empty() && next.offset == 0);
+    banner.nextTitle = "NEXT";
+    render(8300);
+    assert(!titles.active());
+    banner.description.clear();
+    banner.title = "SHORT";
+    render(5200);
+    assert(!titles.active());
+}
+
 int main() {
     UiBus ui;
     ui.setSpelunkrMode(true);
@@ -112,6 +197,7 @@ int main() {
         r.h = height;
         r.interlaced = height == 480;
         const auto screen = layoutFor(r);
+        testLongTitles(screen);
         assert(!planFrame(tuning, screen).synopsis.empty());
         const auto panel = planFrame(expanded, screen);
         assert(!panel.synopsis.empty() && panel.synopsis.y == panel.spelunkrBanner.bottom());

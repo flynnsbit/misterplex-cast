@@ -1049,6 +1049,8 @@ private:
     bool layoutValid_ = false;
     PagePlan plan_;
     Surface surf_;
+    TitleScrolls titles_;
+    int64_t nextTitleMs_ = 0;
     int shown_ = -1;              // the page the core shows (or will at pendingGen_), -1 none
     uint64_t shownKey_ = 0;
     bool busy_[2] = {false, false};
@@ -1110,6 +1112,7 @@ inline int64_t Renderer::doHide(int64_t now) {
         return kMinRedrawMs;
     }
     ++st_.hides;
+    titles_ = {};
     retireShown(uint32_t(g));
     shown_ = -1;
     shownKey_ = 0;
@@ -1259,6 +1262,27 @@ inline int64_t Renderer::tick(int64_t now, const UiState& ui) {
     const uint64_t key = contentKey(ui, L);
     if (shown_ >= 0 && key == shownKey_ && wantDim_ == drawnDim_) {
         ++st_.skippedSameKey;
+        // Like live-page UI updates, copy just the changed pixels. Never
+        // flip a whole guide page or blank a single-buffered CRT for a title.
+        if (titles_.active() && !wantDim_) {
+            if (now >= nextTitleMs_) {
+                for (auto* title : {&titles_.current, &titles_.next}) {
+                    if (title->box.empty())
+                        continue;
+                    const int offset = title->position(now);
+                    if (offset == title->offset)
+                        continue;
+                    title->draw(surf_, offset);
+                    auto* page = fb_.virt + (plan_.base[shown_] - fb_.phys);
+                    const Rect& box = title->box;
+                    for (int y = box.y; y < box.bottom(); ++y)
+                        std::memcpy(page + size_t(y) * plan_.stride + size_t(box.x) * 4,
+                                    surf_.at(box.x, y), size_t(box.w) * 4);
+                }
+                nextTitleMs_ = now + 50;
+            }
+            return nextTitleMs_ - now;
+        }
         return kMinRedrawMs;
     }
     const int64_t minRedraw = (ui.spelunkrGuide.open && !ui.spelunkrStatic) ? kGuideMinRedrawMs : kMinRedrawMs;
@@ -1311,13 +1335,19 @@ inline int64_t Renderer::drawAndShow(int64_t now, const UiState& ui, const Layou
         if (shown_ < 0 && !pageFree(0, acked))
             return kPollMs;
     }
-    paint(surf_, ui, L, f);
+    titles_.current.now = titles_.next.now = now;
+    paint(surf_, ui, L, f, &titles_);
+    for (auto* title : {&titles_.current, &titles_.next})
+        if (title->box.empty())
+            title->identity.clear();
+    nextTitleMs_ = now + 50;
     if (wantDim_ > 0)
         pauseDimApply(surf_.px.data(), surf_.px.size(), wantDim_);
     writeBand(fb_.virt + (np.base[target] - fb_.phys), np.stride, surf_);
     const struct ::h264ring_overlay d = descriptorFor(np, target);
     const int g = port_.show(d);
     if (g <= 0) {
+        titles_ = {};
         logf("overlay: show failed (" + std::to_string(g) + ")");
         return kMinRedrawMs;
     }
