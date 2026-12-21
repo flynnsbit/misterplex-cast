@@ -144,6 +144,20 @@ else
   warn "no misterplex/conf/misterplex.conf.example; the daemon will use built-in defaults"
 fi
 
+# 3b. Core OSD settings: seed default 16-byte PlexOB_v1.CFG once if missing (never overwrite).
+PLEXOB_CFG="$FAT/config/PlexOB_v1.CFG"
+if [ -f "$PLEXOB_CFG" ]; then
+  say "keeping existing core settings: $PLEXOB_CFG"
+else
+  mkdir -p "$FAT/config"
+  if printf '\140\000\020\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$PLEXOB_CFG.mpxtmp"        && mv -f "$PLEXOB_CFG.mpxtmp" "$PLEXOB_CFG"; then
+    say "seeded default core settings: $PLEXOB_CFG"
+  else
+    rm -f "$PLEXOB_CFG.mpxtmp"
+    warn "could not seed $PLEXOB_CFG; daemon will synthesize a default snapshot on service switch"
+  fi
+fi
+
 # 4. One core only, in _Utility. Same rules as install-misterplex.sh.
 BAKD="$MPX/backup"
 for b in "$CORE".bak.[0-9]* "$FAT/MiSTerPlex.rbf".bak.[0-9]*; do

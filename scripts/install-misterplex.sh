@@ -259,6 +259,21 @@ else
   warn "no conf/misterplex.conf.example in the package; the daemon will use built-in defaults"
 fi
 
+# 3b. Core OSD settings: create default 16-byte PlexOB_v1.CFG once if missing so fresh
+# installs can enter Live TV mode before saving settings in the core OSD. Never overwrite.
+PLEXOB_CFG="$FAT/config/PlexOB_v1.CFG"
+if [ -f "$PLEXOB_CFG" ]; then
+  say "keeping existing core settings: $PLEXOB_CFG"
+else
+  say "seeding default core settings: $PLEXOB_CFG"
+  run mkdir -p "$FAT/config"
+  if [ "$DRY" = 1 ]; then
+    say "(dry-run) write 16-byte default baseline to $PLEXOB_CFG"
+  else
+    printf '\140\000\020\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$PLEXOB_CFG.mpxtmp"       && mv -f "$PLEXOB_CFG.mpxtmp" "$PLEXOB_CFG"       || warn "could not seed $PLEXOB_CFG; daemon will synthesize a default snapshot on service switch"
+  fi
+fi
+
 # 4. The core, checked before it is copied.
 want=$(cut -d" " -f1 "$PKG/cores/MiSTerPlex.rbf.md5" | tr 'A-F' 'a-f')
 got=$(md5sum "$PKG/cores/MiSTerPlex.rbf" | cut -d" " -f1)

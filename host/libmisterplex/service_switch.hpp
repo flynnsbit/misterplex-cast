@@ -331,6 +331,13 @@ public:
             img[i] = static_cast<char>((word >> (i * 8)) & 0xff);
         return true;
     }
+    static std::string defaultCfgImage() {
+        static constexpr unsigned char kDefault[16] = {
+            0x60, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        return std::string(reinterpret_cast<const char*>(kDefault), sizeof(kDefault));
+    }
     // ringMenu: live core OSD (h264ring status word 27). When set, .service-save is built from
     // it — PlexOB_v1.CFG on disk is not authoritative (Main often does not flush menu changes).
     bool save(const std::string& path, const unsigned ringMenu[7] = nullptr) const {
@@ -361,7 +368,11 @@ public:
         std::string bytes;
         if (plexob::readSmallFile(path, bytes, big) && bytes.size() >= 4)
             return plexob::writeFileAtomic(path + ".service-save", bytes);
-        return cached_.size() >= 4 && plexob::writeFileAtomic(path + ".service-save", cached_);
+        if (cached_.size() >= 4)
+            return plexob::writeFileAtomic(path + ".service-save", cached_);
+        // Fresh installs have no PlexOB_v1.CFG until the user saves OSD settings; synthesize the
+        // 16-byte Auto/Auto baseline (60 00 10 00 + zeros) so switching to Live TV works out of the box.
+        return plexob::writeFileAtomic(path + ".service-save", defaultCfgImage());
     }
     static bool restore(const std::string& path) {
         bool big = false;

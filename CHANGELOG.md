@@ -2,6 +2,16 @@
 
 All notable changes to MiSTerPlex, written for people running it on a MiSTer.
 
+## v2.1.1 (20 December 2026)
+
+Point fix release resolving the fresh-install Live TV service switch failure when `/media/fat/config/PlexOB_v1.CFG` does not exist yet.
+
+### Fixes
+
+- **Fresh-install Live TV service switch (`a39ed348`).** On a fresh SD install where the user has not yet saved settings in the core F12 OSD, `/media/fat/config/PlexOB_v1.CFG` is absent, causing `PlexCfg::save()` to fail with `media: Service switch state write failed` when switching to Live TV. `PlexCfg::save()` now synthesizes the default 16-byte Auto/Auto baseline (`60 00 10 00` + zeros) when the CFG is missing and no cached copy exists, even when `ringMenu` is null.
+- **Installer & update_all Repair CFG seeding (`a39ed348`).** `install-misterplex.sh`, `mister-db/misterplex_setup.sh`, and `Scripts/configure-misterplex.sh` (Repair / Reinstall) now seed `/media/fat/config/PlexOB_v1.CFG` with the default 16-byte baseline if missing, and never overwrite an existing user CFG. Plain uninstall keeps `PlexOB_v1.CFG`; `--purge` removes it.
+- **Verified on hardware.** Glass-tested on a fresh-card simulation with `PlexOB_v1.CFG` removed: Live TV switch (`--request-spelunkr`) succeeds with zero state-write errors, synthesizes the 16-byte baseline CFG, loads all 42 Spelunkr + 176 Back When channels (`docs/screenshots/hdmi/live-tv-fresh-install.png`), and switches back to Plex cleanly.
+
 ## v2.1.0 (27 November 2026)
 
 Minor feature release bringing a complete AirPlay Audio (RAOP / Apple Music) overhaul with instant connect, dropout-free direct PCM playback, and a CRT-friendly cover-art Now Playing screen, plus a 1990s Prevue Blue & Gold redesign for the Live TV Streaming Guide and matching Channel Overlay.

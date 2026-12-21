@@ -33,8 +33,8 @@ The installer copies it to /media/fat/_Utility/MiSTerPlex.rbf only (one copy).
 
 ## misterplexd
 - Licence: GPL-3.0-or-later (daemon and the MiSTerPlex FPGA fork).
-- Source revision: 910349bc2b96204f3e7770c6db282ac892791dad
-- Docs and installer revision: 910349bc2b96204f3e7770c6db282ac892791dad
+- Source revision: 68d2549d8905768ddb45a75f41ea601d4ee23bf8
+- Docs and installer revision: 68d2549d8905768ddb45a75f41ea601d4ee23bf8
 - Paths: arm/misterplexd, host/libmisterplex, third_party/owenb-h264ring, Makefile
 - Host build from this tree alone: `make plexd`
 - Map: release_artifacts/GPL-SOURCE.md

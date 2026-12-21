@@ -4,7 +4,7 @@
 
 MiSTerPlex turns a MiSTer (DE10-Nano) into a Plex, YouTube, AirPlay, and Live TV player. A custom FPGA core, **MiSTerPlex** (`MiSTerPlex.rbf`, built from the PlexOB fork of MiSTer_h264_decoder), decodes the video in hardware. A daemon on the MiSTer's Linux side, **misterplexd**, talks to Plex, YouTube, AirPlay, and Live TV streams.
 
-The core file used to be called `PlexOB.rbf`; it is now `MiSTerPlex.rbf`, installed in `/media/fat/_Utility/` only. To install or update, see **[Quick start (v2.1.0)](#quick-start-v210)** below and the **[install guide](docs/INSTALL.md)**.
+The core file used to be called `PlexOB.rbf`; it is now `MiSTerPlex.rbf`, installed in `/media/fat/_Utility/` only. To install or update, see **[Quick start (v2.1.1)](#quick-start-v211)** below and the **[install guide](docs/INSTALL.md)**.
 
 ## What it does
 
@@ -101,11 +101,11 @@ See **[docs/SCREENSHOTS.md](docs/SCREENSHOTS.md)** for the full gallery and rema
 
 ## How the install works
 
-A v2.1.0 release ships **one FPGA core**, `MiSTerPlex.rbf` (`BUILD_ID 0x0B112501`, seed 14, md5 `7f048508861967f857a5aacff79bfb6f`), which goes in `/media/fat/_Utility/MiSTerPlex.rbf` only. There is no separate `Plex.rbf` or `PlexOB.rbf`.
+A v2.1.1 release ships **one FPGA core**, `MiSTerPlex.rbf` (`BUILD_ID 0x0B112501`, seed 14, md5 `7f048508861967f857a5aacff79bfb6f`), which goes in `/media/fat/_Utility/MiSTerPlex.rbf` only. There is no separate `Plex.rbf` or `PlexOB.rbf`.
 
 At boot, one line in `/media/fat/linux/user-startup.sh` (`/media/fat/misterplex/bin/misterplexd-boot-rc3.sh "$1" &`) starts `misterplexd` (under `misterplexd_supervise.sh` unless `BOOT_SUPERVISE=0`) and **never loads a core on its own**—the MiSTer stays on its menu until you load **MiSTerPlex** from `_Utility` (or launch via the Scripts menu). You never need to start the daemon yourself.
 
-The v2.1.0 full package (`misterplex-v2.1.0.tar.gz`) includes:
+The v2.1.1 full package (`misterplex-v2.1.1.tar.gz`) includes:
 
 | Payload item | Installed to |
 | --- | --- |
@@ -124,21 +124,21 @@ The v2.1.0 full package (`misterplex-v2.1.0.tar.gz`) includes:
 
 Legacy paths from older pre-releases (`/media/fat/MiSTerPlex.rbf`, old `PlexOB.rbf`, `/media/fat/Scripts/misterplex_setup.sh`, and `/media/fat/misterplex/{licenses,docs,scripts}/`) are cleaned up automatically by the installer and setup.
 
-## Quick start (v2.1.0)
+## Quick start (v2.1.1)
 
 ### Option A: Release tarball (`install-misterplex.sh`)
 
-1. Download `misterplex-v2.1.0.tar.gz` and `SHA256SUMS` (or `MD5SUMS`) from https://github.com/flynnsbit/misterplex-cast/releases, verify the checksum, and unpack it:
+1. Download `misterplex-v2.1.1.tar.gz` and `SHA256SUMS` (or `MD5SUMS`) from https://github.com/flynnsbit/misterplex-cast/releases, verify the checksum, and unpack it:
 
    ```sh
-   tar xzf misterplex-v2.1.0.tar.gz
+   tar xzf misterplex-v2.1.1.tar.gz
    ```
 
 2. Copy the folder to `/tmp` on the MiSTer and run `install-misterplex.sh`:
 
    ```sh
-   scp -r misterplex-v2.1.0 root@<mister-ip>:/tmp/
-   ssh root@<mister-ip> 'cd /tmp/misterplex-v2.1.0 && sh install-misterplex.sh'
+   scp -r misterplex-v2.1.1 root@<mister-ip>:/tmp/
+   ssh root@<mister-ip> 'cd /tmp/misterplex-v2.1.1 && sh install-misterplex.sh'
    ```
 
    `install-misterplex.sh` verifies `SHA256SUMS`, saves `<path>.bak.<stamp>` backups of replaced files (keeping old cores in `/media/fat/misterplex/backup/`), records `.misterplex-created` / `.misterplex-files` manifests for clean uninstall, adds the boot line to `/media/fat/linux/user-startup.sh` once, and preserves any existing `/media/fat/linux/misterplex.conf` (seeding it from `conf/misterplex.conf.example` when missing). Pass `--dry-run` to preview changes without modifying the SD card, or `--reboot` to reboot on completion.
@@ -381,7 +381,7 @@ Press **F12** while `MiSTerPlex.rbf` is loaded (settings persist in `/media/fat/
 
 `DECODE` (`1280x720`), `TRANSCODE_PROFILE` (`720p`), `WEAK_RES`, `WEAK_BITRATE`, `PRESENT` (`fpga`), `PRESENT_MEM` (`auto`), `STREAM` (`1`), `STREAM_SKIP_RGB` (`auto`), `FFMPEG` apply only to the retired fallback `Plex.rbf` core (not shipped in v2.0.0) or transitional paths.
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete v2.1.0, v2.0.1, and v2.0.0 change list.
+See [CHANGELOG.md](CHANGELOG.md) for the complete v2.1.1, v2.0.1, and v2.0.0 change list.
 
 ## Known issues
 
@@ -393,13 +393,13 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete v2.1.0, v2.0.1, and v2.0.0 cha
 
 ## Source and license
 
-This project is free software under the **GNU General Public License, version 3 or (at your option) any later version** (GPL-3.0-or-later), the same licence as the upstream PlexOB core by owenb321. The vendored `hps/` client library from owenb321 stays under its own MIT licence (packaging/licenses/owenb-h264ring). See [LICENSE](LICENSE), [NOTICE](NOTICE), and [SOURCE.md](SOURCE.md). `MiSTerPlex.rbf` is built from the PlexOB core; its source is in this repository (`fpga/`) and in the release source archive below. The complete corresponding source is this repository, https://github.com/flynnsbit/misterplex-cast. Source revision: 910349bc2b96204f3e7770c6db282ac892791dad. Licence texts stay in this repository and in the source archive; the installer does not copy them to the MiSTer. Source code and releases: https://github.com/flynnsbit/misterplex-cast (downloads: https://github.com/flynnsbit/misterplex-cast/releases).
+This project is free software under the **GNU General Public License, version 3 or (at your option) any later version** (GPL-3.0-or-later), the same licence as the upstream PlexOB core by owenb321. The vendored `hps/` client library from owenb321 stays under its own MIT licence (packaging/licenses/owenb-h264ring). See [LICENSE](LICENSE), [NOTICE](NOTICE), and [SOURCE.md](SOURCE.md). `MiSTerPlex.rbf` is built from the PlexOB core; its source is in this repository (`fpga/`) and in the release source archive below. The complete corresponding source is this repository, https://github.com/flynnsbit/misterplex-cast. Source revision: 68d2549d8905768ddb45a75f41ea601d4ee23bf8. Licence texts stay in this repository and in the source archive; the installer does not copy them to the MiSTer. Source code and releases: https://github.com/flynnsbit/misterplex-cast (downloads: https://github.com/flynnsbit/misterplex-cast/releases).
 
 ### Source code
 
 See [SOURCE.md](SOURCE.md) for the directory layout, licensing policy, and full build instructions for both the ARM daemon and the FPGA bitstream. Each release page carries, next to the install package, the complete corresponding source for that build:
 
-- `misterplex-v2.1.0-source.tar.gz`: release licences, docs, `source/` tarballs (PlexOB RTL and `gcast-ffmpeg` GPL helper sources), and kernel module source.
+- `misterplex-v2.1.1-source.tar.gz`: release licences, docs, `source/` tarballs (PlexOB RTL and `gcast-ffmpeg` GPL helper sources), and kernel module source.
 - The repository source export for the release, buildable with `scripts/repro_arm_build.sh`.
 - Upstream source archives statically linked into `misterplexd`: UxPlay at `4e95a9ec` (patches in `tools/airplay/uxplay-patches/`), FFmpeg 8.1.2, OpenSSL 3.0.15, libplist 2.6.0, and the toolchain source snapshots (Arm GNU Toolchain `13.2.Rel1` (`GCC 13.2.1` / `glibc 2.38`) for `misterplexd` and Ubuntu armhf cross toolchain (`GCC 13.3.0` / `glibc 2.39`) for helper `ffmpeg`/`ffprobe`).
 
