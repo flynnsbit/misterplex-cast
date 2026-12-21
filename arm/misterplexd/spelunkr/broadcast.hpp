@@ -79,6 +79,10 @@ inline bool hostIsPlutoCdn(const std::string& h) {
 
 inline bool hostIsPlutoOwned(const std::string& h) { return hostIsPlutoTv(h) || hostIsPlutoCdn(h); }
 
+inline bool hostIsBackWhen(const std::string& h) {
+    return plutoHostnameWellFormed(h) && hostSuffixMatch(h, "backwhen.stream", ".backwhen.stream");
+}
+
 // Reject characters that make urlHost and libav's av_url_split disagree
 // on the host (notably backslash), plus userinfo and controls. A schedule
 // URL containing these must not pass the allow-list and then be fetched.
@@ -131,7 +135,7 @@ inline bool hostAllowed(const std::string& url) {
         return false;
     if (h == "spelunkr.tv" || h == "www.spelunkr.tv")
         return true;
-    if (h == "backwhen.stream" || h == "www.backwhen.stream")
+    if (hostIsBackWhen(h))
         return true;
     if (misterplex::plutoLiveEnabled() && hostIsPlutoOwned(h))
         return true;

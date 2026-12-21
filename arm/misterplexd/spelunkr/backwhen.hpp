@@ -40,13 +40,13 @@ inline constexpr const char* kBackWhenSchedulesUrl = "https://backwhen.stream/ap
 // Official Back When numbers start at 1 and collide with Spelunkr dials.
 // Dial 1000+official is unique and deterministic (official CH 8 -> 1008).
 inline constexpr int kBackWhenDialBase = 1000;
-inline constexpr int kBackWhenFetchTimeoutSec = 5;
+inline constexpr int kBackWhenFetchTimeoutSec = 10;
 inline constexpr int kBackWhenRetrySec = 30;
 inline constexpr int kBackWhenRetryMaxSec = 600;  // cap exponential backoff at 10 min
 inline constexpr int64_t kBackWhenMaxHorizonSec = 7 * 24 * 3600;
 inline constexpr int64_t kBackWhenMaxSleepSec = 24 * 3600;
 inline constexpr int kBackWhenRefreshLeadSec = 600;  // refresh 10 min before valid_until
-inline constexpr size_t kBackWhenMaxBody = 4u << 20;
+inline constexpr size_t kBackWhenMaxBody = 16u << 20;
 
 inline int backWhenDial(int officialNum) {
     if (officialNum <= 0 || officialNum > std::numeric_limits<int>::max() - kBackWhenDialBase)
@@ -136,11 +136,9 @@ inline std::string lowerAscii(const char* e) {
 }
 
 inline bool backwhenHostAllowed(const std::string& url) {
-    if (url.rfind("https://backwhen.stream/", 0) == 0)
-        return true;
-    if (url.rfind("https://www.backwhen.stream/", 0) == 0)
-        return true;
-    return false;
+    if (url.rfind("https://", 0) != 0 || urlHasForbiddenChars(url) || !urlPortAllowed(url))
+        return false;
+    return hostIsBackWhen(urlHost(url));
 }
 
 inline int hexNibble(char c) {
@@ -547,7 +545,8 @@ inline bool loadBackWhenSection(const std::string& lineupBody, const std::string
     std::vector<BackWhenSchedule> sch;
     if (!parseBackWhenLineup(lineupBody, lu))
         return false;
-    parseBackWhenSchedules(schedBody, sch, validUntil);
+    if (!parseBackWhenSchedules(schedBody, sch, validUntil))
+        return false;
     if (!buildBackWhenSection(lu, sch, out, mans))
         return false;
     if (nowSec > 0) {

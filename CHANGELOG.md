@@ -2,6 +2,17 @@
 
 All notable changes to MiSTerPlex, written for people running it on a MiSTer.
 
+## v2.1.2 (20 December 2026)
+
+Point fix release restoring the Back When Live TV guide and streams after Back When moved 12 music-video channels to `music.backwhen.stream` and its schedule feed grew past 4 MiB.
+
+### Fixes
+
+- **Back When schedule download limit (`2d9a403f`).** `/api/schedules?pods=1&hours=6` grew to about 4.4 MB. The 4 MiB download cap cut the JSON off without an error, so the schedule could not be parsed and all 174 Back When streaming channels showed `NO PROGRAMME`. The limit is now 16 MiB and the fetch timeout is 10 seconds.
+- **Fail closed on an unreadable schedule (`2d9a403f`).** `loadBackWhenSection()` ignored a failed schedule parse and filled every channel with `NO PROGRAMME` placeholders. It now returns failure so the section is retried instead of cached as empty.
+- **`music.backwhen.stream` allowed (`2d9a403f`).** The host allow-list now accepts `backwhen.stream` and its subdomains, so the 12 music-video channels play, while look-alike hosts are still rejected.
+- **Verified on hardware.** Glass-tested on MiSTer against the live 4.4 MB feed: 174/174 Back When streaming channels populated, 0 `NO PROGRAMME` (`docs/screenshots/hdmi/backwhen-guide-fixed.png`), and Back When playback on BW 1007 and BW 1065 (`docs/screenshots/hdmi/backwhen-playback.png`).
+
 ## v2.1.1 (20 December 2026)
 
 Point fix release resolving the fresh-install Live TV service switch failure when `/media/fat/config/PlexOB_v1.CFG` does not exist yet.
