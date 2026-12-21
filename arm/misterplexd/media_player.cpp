@@ -2158,13 +2158,13 @@ void MediaPlayer::dispatchPlaybackInput(PlaybackCommand command) {
     log(std::string("media: input cmd=") + std::to_string(static_cast<int>(command)));
     if (spelunkrTv_.load() &&
         misterplex::spelunkr::spelunkrTvForwardsToFrontend(command, spelunkrGuideOpen_.load())) {
-      // Swallow even before setSpelunkrCmd (lineup GET). Idle Down/Browse must
-      // not open Plex. The overlay's deliberate Stop exits TV through its
-      // frontend. SkipBack to 0 looks like CH 8 stuck (GH#411).
+      // Keep Live TV input out of Plex even while the lineup is loading.
       std::function<void(PlaybackCommand)> spelunkrCmd;
       {
         std::lock_guard<std::mutex> lock(spelunkrCmdMu_);
         spelunkrCmd = spelunkrCmd_;
+        if (!spelunkrCmd)
+            startupGuide_ = spelunkr::startupGuideRequested(startupGuide_, command);
       }
       if (command == PlaybackCommand::Browse)
         command = PlaybackCommand::GuideToggle;
@@ -2464,7 +2464,9 @@ bool MediaPlayer::markerSuppressEof() const {
     return marker_.suppressNaturalEof();
 }
 
-int64_t MediaPlayer::mediaMs() const {
+int64_t MediaPlayer::mediaMs(bool* measured) const {
+    if (measured)
+        *measured = false;
 #if defined(MPX_HAVE_OWENB_RING)
     std::shared_ptr<owenb::OwenbPlayer> ob;
     {
@@ -2475,6 +2477,8 @@ int64_t MediaPlayer::mediaMs() const {
         int64_t ms = 0;
         uint32_t stamp = 0;
         ob->readMedia(ms, stamp);
+        if (measured)
+            *measured = (stamp & 0xffu) == 2; // core STC, not a seek target or landing
         return ms;
     }
 #else
@@ -5885,9 +5889,13 @@ bool MediaPlayer::airplayAudioRingActive() {
     return airplayAudioRingActive_;
 }
 
-bool MediaPlayer::beginAirplayAudioSession() {
-    if (!airplayMirrorProd_)
+bool MediaPlayer::beginDirectAudioSession(bool stationMusic) {
+    if (stationMusic) {
+        if (!prepareAirplayMirrorProducer())
+            return false;
+    } else if (!airplayMirrorProd_) {
         prepareAirplayMirrorProducer();
+    }
 #if defined(MPX_HAVE_OWENB_RING) && defined(MPX_HAVE_LIBAV)
     std::shared_ptr<owenb::OwenbPlayer> ob;
     {
@@ -5912,14 +5920,16 @@ bool MediaPlayer::beginAirplayAudioSession() {
         rasterW = ob->currentRasterWidth();
         std::string err;
         const int pic = pictureSessionMode().load();
-        ob->armPicture(pic);
+        if (!stationMusic)
+            ob->armPicture(pic);
         if (!ob->claimExternalPlay(err)) {
             log("media: airplay audio idle->play claim failed: " + err);
             airplayAudioPreRollArmed_ = false;
             airplayAudioPreRoll_.clear();
             return false;
         }
-        ob->requestPicture(pic);
+        if (!stationMusic)
+            ob->requestPicture(pic);
     }
 #endif
     const auto r = airplayMirrorProd_->begin(airplayMirrorSession_);
@@ -5935,7 +5945,7 @@ bool MediaPlayer::beginAirplayAudioSession() {
         return false;
     }
 #if defined(MPX_HAVE_OWENB_RING) && defined(MPX_HAVE_LIBAV)
-    if (ob && picturePumpShared())
+    if (!stationMusic && ob && picturePumpShared())
         ob->pumpPicture();
 #endif
     // Push two raster-matched low-latency black IDRs so the decoder commits a clean black
@@ -5973,6 +5983,13 @@ bool MediaPlayer::beginAirplayAudioSession() {
     airplayAudioPreRollArmed_ = false;
     airplayAudioPcm_.reset();
     airplayAudioPcm_.setMinChunk(1920);   // >= 10 ms @ 48 kHz s16le stereo (h264ring.h: >= 5 ms)
+    // A station card owns its own overlay and live deadline, with no video watchdog.
+    if (stationMusic) {
+        airplayAudioPreRoll_.clear();
+        airplayMirrorSeq_ = 2; // after the two black frames
+        log("media: station music session begin");
+        return true;
+    }
     playing_.store(true);
     paused_.store(false);
     const size_t preRollBytes = airplayAudioPreRoll_.size();
@@ -5995,6 +6012,24 @@ bool MediaPlayer::beginAirplayAudioSession() {
 #endif
     log("media: airplay audio session begin (direct OwenbRing, " +
         std::string(use720p ? "720p" : "480p") + " black AU, preroll=" + std::to_string(preRollBytes) + "B)");
+    return true;
+}
+
+bool MediaPlayer::pushStationVideo(const uint8_t* annexb, size_t len) {
+    std::lock_guard<std::mutex> lock(airplayMirrorMu_);
+    if (!airplayAudioRingActive_ || !airplayMirrorProd_)
+        return false;
+    h264stream::AccessUnitView au;
+    au.session_id = airplayMirrorSession_;
+    au.seq = airplayMirrorSeq_;
+    au.annexb = annexb;
+    au.len = len;
+    au.discontinuity = (au.seq == 2);
+    au.pts90k = h264stream::kNoPts90k;
+    au.low_latency = true;
+    if (airplayMirrorProd_->pushAccessUnit(au) != h264stream::PushResult::Ok)
+        return false;
+    ++airplayMirrorSeq_;
     return true;
 }
 
@@ -6050,7 +6085,7 @@ void MediaPlayer::endAirplayAudioSession() {
     if (ob)
         ob->releaseExternalPlay();
 #endif
-    log("media: airplay audio session end (direct OwenbRing accepted=" + std::to_string(accepted) +
+    log("media: direct audio session end (OwenbRing accepted=" + std::to_string(accepted) +
         " dropped=" + std::to_string(dropped) + ")");
 }
 
@@ -6267,7 +6302,7 @@ std::shared_ptr<owenb::PrefetchedInput> MediaPlayer::prefetchSpelunkr(
     int64_t headerCacheSize, const std::string& headerCacheEtag,
     uint64_t logGen, int logAttempt, int64_t timeoutMs,
     std::shared_ptr<std::atomic<int64_t>> zapRestartExtraMs,
-    std::function<bool()> extendOnProgress) {
+    std::function<bool()> extendOnProgress, std::function<int64_t()> scheduledSeekMs) {
     timedOut = false;
 #if defined(MPX_HAVE_OWENB_RING) && defined(MPX_HAVE_LIBAV)
     if (!spelunkrTv_.load() || sessionBackend() != VideoBackend::OwenbRing) {
@@ -6284,6 +6319,7 @@ std::shared_ptr<owenb::PrefetchedInput> MediaPlayer::prefetchSpelunkr(
     req.url = url;
     req.headers = headers;
     req.startMs = misterplex::spelunkr::pluto_live::plutoSpelunkrOpenStartMs(url, offsetMs);
+    req.scheduledSeekMs = std::move(scheduledSeekMs);
     req.containerSeek = misterplex::spelunkr::pluto_live::plutoSpelunkrOpenContainerSeek(url, req.startMs);
     // P2 header (moov) cache: opt-in only (Plex plays never set this), keyed on (url, size, etag).
     req.headerCacheSize = headerCacheSize;
@@ -6318,6 +6354,7 @@ std::shared_ptr<owenb::PrefetchedInput> MediaPlayer::prefetchSpelunkr(
     (void)timeoutMs;
     (void)zapRestartExtraMs;
     (void)extendOnProgress;
+    (void)scheduledSeekMs;
     err = "Spelunkr prefetch is not built";
     return {};
 #endif
@@ -6368,6 +6405,16 @@ bool MediaPlayer::prepareSpelunkrVideo() {
     return true;
 }
 
+void MediaPlayer::showStationCard(const std::string& credit, const std::string& text, bool video) {
+#if defined(MPX_HAVE_OWENB_RING)
+    withObUi([&](owenb_osd::UiBus& ui) { ui.setStationCard(credit, text, video); });
+#else
+    (void)credit;
+    (void)text;
+    (void)video;
+#endif
+}
+
 void MediaPlayer::showSpelunkrBanner(const std::string& dial, const std::string& name, const std::string& title,
                                     bool tuning) {
 #if defined(MPX_HAVE_OWENB_RING)
@@ -6397,6 +6444,20 @@ void MediaPlayer::showSpelunkrBanner(const std::string& dial, const std::string&
 #endif
 }
 
+bool MediaPlayer::advanceSpelunkrDisplay(const std::string& dial, const std::string& description) {
+#if defined(MPX_HAVE_OWENB_RING)
+    bool handled = false;
+    withObUi([&](owenb_osd::UiBus& ui) {
+        handled = ui.advanceSpelunkrDisplay(obUiNowMs(), dial, description);
+    });
+    return handled;
+#else
+    (void)dial;
+    (void)description;
+    return false;
+#endif
+}
+
 void MediaPlayer::fillSpelunkrBannerTitle(const std::string& title, const std::string& name) {
 #if defined(MPX_HAVE_OWENB_RING)
     withObUi([&](owenb_osd::UiBus& ui) { ui.fillSpelunkrBannerTitle(title, name); });
@@ -6421,7 +6482,8 @@ void MediaPlayer::setSpelunkrBannerMeta(owenb_osd::GuideSource source, const std
 #endif
 }
 
-void MediaPlayer::beginSpelunkrTune(uint64_t gen, const std::string &dial, const std::string &name) {
+void MediaPlayer::beginSpelunkrTune(uint64_t gen, const std::string &dial, const std::string &name,
+                                     bool scheduledBreak) {
 #if defined(MPX_HAVE_OWENB_RING)
     {
         std::lock_guard<std::mutex> lock(obMu_);
@@ -6433,9 +6495,10 @@ void MediaPlayer::beginSpelunkrTune(uint64_t gen, const std::string &dial, const
     spelunkrPendingSinceMs_.store(obUiNowMs(), std::memory_order_release);
     withObUi([&](owenb_osd::UiBus &ui) {
         // GH#410: first tune and zap both show the destination so first picture can stamp 2 s.
-        ui.armPlayPending(gen, {}, dial, name);
+        ui.armPlayPending(gen, {}, dial, name, scheduledBreak);
     });
 #else
+    (void)scheduledBreak;
     (void)gen;
     (void)dial;
     (void)name;
@@ -6775,6 +6838,7 @@ void MediaPlayer::setSpelunkrGuideOverlay(bool open, int cursor, int viewStart,
         r.source = g.source;
         r.dial = std::move(g.dial);
         r.channelName = std::move(g.channelName);
+        r.track = std::move(g.track);
         r.nowTitle = std::move(g.nowTitle);
         r.nextTitle = std::move(g.nextTitle);
         r.remainingMin = g.remainingMin;
@@ -6789,10 +6853,10 @@ void MediaPlayer::setSpelunkrGuideOverlay(bool open, int cursor, int viewStart,
 
 int MediaPlayer::spelunkrGuidePageRows() const {
     int rows = 0;
-#ifdef MISTERPLEX_OWENB_RING
+#if defined(MPX_HAVE_OWENB_RING) && defined(MPX_HAVE_LIBAV)
     std::shared_ptr<owenb::OwenbPlayer> ob;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<std::mutex> lock(obMu_);
         ob = ob_;
     }
     if (ob)
@@ -7040,6 +7104,7 @@ void MediaPlayer::obInputLoop() {
             std::lock_guard<std::mutex> lk(libraryMu_);
             libraryVisible = library_.visible;
         }
+        dec.setLiveTv(spelunkrTv_.load(), spelunkrGuideOpen_.load());
         dec.setReadyIdle(owenb::obReadyIdleForMenuKey(ob->active(), libraryVisible));
         dec.setTextKeyHandler([this](unsigned code, bool extended) {
             if (!plexUi_ || !plexUi_->usingShell() || !plexUi_->shellSearchOpen())
@@ -7725,6 +7790,9 @@ bool MediaPlayer::playOwenbRoute(const std::string& urlOrPath, int64_t startOffs
             std::to_string(attempt) + ")");
         return owenbSeek(ms, {}, generation);
     };
+    // A scheduled tune must rejoin live time. Skip the PMS-only seek and its backoff.
+    if (spelunkrTv_.load())
+        cfg.onPrematureEof = {};
     cfg.onSubtitleSelect = [this, epoch](int subtitleStreamId) {
         if (playEpoch_.load() != epoch)
             return;
@@ -7912,8 +7980,7 @@ bool MediaPlayer::playOwenbRoute(const std::string& urlOrPath, int64_t startOffs
             const int64_t bannerGone = m.bannerGoneMs;
             const bool hadPicture = m.hadPicture;
             auto toasts = std::move(m.toasts);
-            m = owenb_osd::UiModel{};
-            m.spelunkr = spelunkrTv_.load();
+            m.resetForPlayback(spelunkrTv_.load());
             m.toasts = std::move(toasts);
             // GH#648: a late reset after first picture must not drop the sticky
             // bit and let Open the Guide show the landing when the banner expires.
@@ -8111,7 +8178,7 @@ void MediaPlayer::owenbPlayEnded(uint64_t epoch, uint64_t generation, owenb::End
         // browse-lane #620 second review P3: CoreLost / RingError land as before; only a failed source skips.
         const bool skipItem = spelunkr::midPlayEndSkipsItem(r == owenb::EndReason::NeedsTranscode,
                                                             r == owenb::EndReason::SourceError);
-        if (!(skipItem && spelunkrPlayFailed_ && spelunkrPlayFailed_(why)))
+        if (!(skipItem && spelunkrPlayFailed_ && spelunkrPlayFailed_(generation, r == owenb::EndReason::SourceError, why)))
             showSpelunkrError(why, true);
     } else if (idleOnOpenFail) {
         std::string name, hint;
@@ -8286,7 +8353,7 @@ void MediaPlayer::owenbPauseResume(bool pause) {
 
 void MediaPlayer::stopOwenbPlay() {
     endAirplayMirrorSession();   // no-op unless a mirror session holds the ring
-    endAirplayAudioSession();    // no-op unless a direct RAOP audio session holds the ring
+    endAirplayAudioSession();    // no-op unless a direct audio session holds the ring
 #if defined(MPX_HAVE_OWENB_RING)
     std::shared_ptr<owenb::OwenbPlayer> ob;
     {

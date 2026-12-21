@@ -1,5 +1,5 @@
 #pragma once
-// Public Spelunkr broadcast feed (spelunkr.tv/broadcast/). No supabase. No Origin spoof.
+// Public Spelunkr broadcast feed (data.spelunkr.tv/). No supabase. No Origin spoof.
 // Item filename is `file` (happy-trees) or `mp4` (saturday-morning). Both are observed.
 
 #include "gcast/mini_json.hpp"
@@ -18,7 +18,7 @@ namespace misterplex {
 namespace spelunkr {
 
 inline constexpr const char* kBroadcastOrigin = "https://spelunkr.tv";
-inline constexpr const char* kBroadcastBase = "https://spelunkr.tv/broadcast/";
+inline constexpr const char* kBroadcastBase = "https://data.spelunkr.tv/";
 inline constexpr const char* kArchiveDownload = "https://archive.org/download/";
 inline constexpr const char* kArchiveMetadata = "https://archive.org/metadata/";
 // Empty ffmpeg UA → archive.org 400. Lavf is what host ffprobe sends.
@@ -415,6 +415,7 @@ struct Channel {
     std::string section;  // "Spelunkr" or "Back When"
     std::string kind;     // ia/weather/pluto/board or empty for spelunkr.tv
     std::vector<VersionPtr> versions;
+    std::string description;
 };
 
 struct Lineup {
@@ -425,13 +426,38 @@ struct Lineup {
     std::vector<Channel> channels;
 };
 
+struct StationCue {
+    std::string url;
+    int64_t fromMs, toMs, trackOffsetMs, fadeInMs, fadeOutMs;
+    double level;
+    std::string credit;
+};
+
+struct StationClip {
+    std::string id, file;
+    int64_t fromMs = 0, toMs = 0, fileEndMs = 0, hideTextUntilMs = 0;
+    bool visibleAt(int64_t ms) const { return !id.empty() && fromMs <= ms && ms < toMs; }
+    int64_t fileStartMs() const { return fileEndMs - (toMs - fromMs); }
+};
+
+struct StationSlide {
+    int64_t startMs, endMs;  // relative to the start of this break
+    std::string text;
+};
+
 struct Item {
+    StationClip clip;
+    std::vector<StationSlide> slides;
+    std::vector<StationCue> music;
+    bool commercial = false;  // playable Spelunkr slice, unlike a Back When ad
     std::string id;    // Archive identifier
     std::string file;  // filename inside the item
     int64_t moov = 0;
     int durationSec = 0;
     std::string title;
     std::string year;
+    // Published row times and offset within the original recording.
+    int64_t rowStartMs = 0, rowLengthMs = 0, fileBaseMs = 0;
     // Back When absolute-clock fields (0 / empty = unused; Spelunkr cycle model).
     int64_t startUnix = 0;
     int64_t endUnix = 0;
@@ -440,6 +466,7 @@ struct Item {
     bool ad = false;
     bool playable = true;
     std::string flag;  // unsupported banner text when playable is false
+    std::string description;
 };
 
 struct Manifest {
@@ -447,6 +474,7 @@ struct Manifest {
     std::string channel;
     int version = 0;
     bool absoluteClock = false;  // Back When s/e unix times, not cycle/startIndex
+    std::string dayPath;  // immutable Spelunkr timetable cache key
     std::vector<Item> items;
 };
 
@@ -467,6 +495,7 @@ inline bool parseChannel(const airplay::Json& j, Channel& o) {
         return false;
     o.id = jsonStr(j.get("id"));
     o.name = jsonStr(j.get("name"));
+    o.description = jsonStr(j.get("description"));
     o.dial = static_cast<int>(jsonInt(j.get("dial")));
     o.color = jsonStr(j.get("color"));
     o.family = jsonStr(j.get("family"));

@@ -180,6 +180,13 @@ inline int64_t spelunkrPrefetchBudgetMs(bool plutoLiveHlsItem, int64_t zapWindow
 // The per-attempt constants above are unchanged.
 inline constexpr int kSpelunkrMaxZapWindowRestarts = 2;
 
+// For a scheduled MP4, renew the same open only for bytes served since
+// the last deadline. The timetable boundary still ends the attempt.
+// The separate retry limit applies to reopens and legacy sources.
+inline bool scheduledHeaderProgress(int64_t previous, int64_t received, int64_t remainingMs) {
+    return remainingMs > 0 && received > previous;
+}
+
 inline bool mayRestartZapWindow(int restartsSoFar) {
     return restartsSoFar >= 0 && restartsSoFar < kSpelunkrMaxZapWindowRestarts;
 }

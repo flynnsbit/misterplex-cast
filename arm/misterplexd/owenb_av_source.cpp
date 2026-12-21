@@ -23,12 +23,16 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -43,6 +47,43 @@ extern "C" {
 
 namespace misterplex::owenb {
 namespace {
+
+#ifdef __linux__
+// MiSTer can launch the daemon pinned to CPU 1. Large MP4 sample tables
+// then contend with playback for seconds even on a cache hit. Let just the
+// opening thread use either core until the scheduled stream has opened.
+class SpelunkrOpenAffinity {
+    cpu_set_t saved{};
+    bool changed = false;
+public:
+    explicit SpelunkrOpenAffinity(bool enabled) {
+        if (!enabled || sched_getaffinity(0, sizeof saved, &saved) != 0 ||
+            CPU_COUNT(&saved) != 1 || !CPU_ISSET(1, &saved))
+            return;
+        cpu_set_t both = saved;
+        CPU_SET(0, &both);
+        changed = sched_setaffinity(0, sizeof both, &both) == 0;
+    }
+    SpelunkrOpenAffinity(const SpelunkrOpenAffinity&) = delete;
+    SpelunkrOpenAffinity& operator=(const SpelunkrOpenAffinity&) = delete;
+    ~SpelunkrOpenAffinity() {
+        if (changed && sched_setaffinity(0, sizeof saved, &saved) != 0)
+            fprintf(stderr, "misterplexd: spelunkr: restoring open affinity failed errno=%d\n", errno);
+    }
+};
+#endif
+
+
+// Wall time includes SD, network and scheduling waits. Measure CPU on
+// just the opening thread so other playback and guide work is excluded.
+double openThreadCpuMs() {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    timespec ts{};
+    if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+        return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+#endif
+    return -1;
+}
 
 // GATE7-1018: the codec-probe packet budget (libav default 2500); see AvSource::open.
 constexpr const char* kMaxProbePackets = "64";
@@ -365,6 +406,7 @@ public:
         const bool wantHeaderCache = req.headerCacheSize >= 0;
         bool usedHeaderIo = false;
         misterplex::spelunkr::HeaderCacheKey headerKey;
+        const double cpuStart = wantHeaderCache ? openThreadCpuMs() : -1;
         const auto openT0 = std::chrono::steady_clock::now();
         if (wantHeaderCache) {
             if (!headerStore_)
@@ -382,20 +424,35 @@ public:
             : rangeIo_.attach(fmt_, req.url, req.headers, [this] { return onInterrupt() != 0; })
                 ? misterplex::httprange::probeName(req.url)
                 : req.url;
-        const int rc = avformat_open_input(&fmt_, openName.c_str(), nullptr, &o);
+        const auto demuxStart = std::chrono::steady_clock::now();
+        const int rc = [&] {
+#ifdef __linux__
+            SpelunkrOpenAffinity affinity(wantHeaderCache && req.scheduledSeekMs);
+#endif
+            return avformat_open_input(&fmt_, openName.c_str(), nullptr, &o);
+        }();
+        const auto openEnd = std::chrono::steady_clock::now();
         av_dict_free(&o);
-        const auto openMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - openT0).count();
         if (usedHeaderIo) {
+            const double cpuEnd = openThreadCpuMs();
             const auto& hs = headerIo_.stats();
+            using Millis = std::chrono::duration<double, std::milli>;
+            const double openMs = Millis(openEnd - openT0).count();
+            const double setupMs = Millis(demuxStart - openT0).count();
+            const double ioMs = Millis(hs.callbackTime).count();
+            // MP4 sample tables are parsed here, before find_stream_info.
+            const double demuxMs = Millis(openEnd - demuxStart).count() - ioMs;
             std::fprintf(stderr,
                          "misterplexd: spelunkr header-cache %s moov_offset=%lld moov_size=%lld "
                          "bytes_read=%lld cached_bytes=%lld live_bytes=%lld open_ms=%.1f "
-                         "live_open_ms=%lld live_seek_ms=%lld cache_read_ms=%lld live_opens=%d "
+                         "setup_ms=%.1f avio_ms=%.1f demux_ms=%.1f open_cpu_ms=%.1f "
+                         "live_open_ms=%lld live_seek_ms=%lld cache_read_ms=%.2f live_opens=%d "
                          "live_seeks=%d reconnects=%d rc=%d\n",
-                         hs.cacheHit ? "hit" : "miss", (long long)hs.moovOffset, (long long)hs.moovSize,
+                         hs.cacheHit ? "hit" : hs.resumedFromPartial ? "partial" : "miss", (long long)hs.moovOffset, (long long)hs.moovSize,
                          (long long)(fmt_ && fmt_->pb ? fmt_->pb->bytes_read : 0),
                          (long long)hs.cachedBytesServed, (long long)hs.liveBytesRead, openMs,
-                         (long long)hs.liveOpenMs, (long long)hs.liveSeekMs, (long long)hs.cacheReadMs,
+                         setupMs, ioMs, demuxMs, cpuStart >= 0 && cpuEnd >= cpuStart ? cpuEnd - cpuStart : -1.0,
+                         (long long)hs.liveOpenMs, (long long)hs.liveSeekMs, Millis(hs.cacheReadTime).count(),
                          hs.liveOpens, hs.liveSeeks, hs.liveReconnects, rc);
         }
         if (rc < 0) {
@@ -450,21 +507,25 @@ public:
             // browse-lane P2-A: on a find_stream_info failure, openStopped_/openCapped_ (cancel / zap
             // window / prefetch-slice timeout, not a genuine protocol error) persists a
             // resumable partial of what was read instead of dropping it.
+            const auto finalizeStart = std::chrono::steady_clock::now();
             headerIo_.finalizeHeader(r >= 0, openStopped_ || openCapped_);
+            const double finalizeMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - finalizeStart).count();
             const auto& hs = headerIo_.stats();
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - openT0).count();
             std::fprintf(stderr,
                          "misterplexd: spelunkr header-cache find_stream_info moov_offset=%lld "
-                         "bytes_read=%lld elapsed_ms=%.1f mov_parse_ms=%lld r=%d\n",
+                         "bytes_read=%lld elapsed_ms=%.1f stream_info_ms=%lld finalize_ms=%.1f r=%d\n",
                          (long long)hs.moovOffset, (long long)(fmt_ && fmt_->pb ? fmt_->pb->bytes_read : 0), ms,
-                         (long long)movParseMs, r);
+                         (long long)movParseMs, finalizeMs, r);
             if (req.headerCacheStatsOut) {
                 req.headerCacheStatsOut->cacheHit = hs.cacheHit;
                 req.headerCacheStatsOut->cachedBytesServed = hs.cachedBytesServed;
                 req.headerCacheStatsOut->liveBytesRead = hs.liveBytesRead;
                 req.headerCacheStatsOut->liveOpenMs = hs.liveOpenMs;
                 req.headerCacheStatsOut->liveSeekMs = hs.liveSeekMs;
-                req.headerCacheStatsOut->cacheReadMs = hs.cacheReadMs;
+                req.headerCacheStatsOut->cacheReadMs =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(hs.cacheReadTime).count();
                 req.headerCacheStatsOut->movParseMs = movParseMs;
                 req.headerCacheStatsOut->liveOpens = hs.liveOpens;
                 req.headerCacheStatsOut->liveSeeks = hs.liveSeeks;
@@ -623,13 +684,18 @@ public:
             else if (!armTextSubtitle(textAt, subErr))
                 std::fprintf(stderr, "misterplexd: soft subtitle not opened: %s\n", subErr.c_str());
         }
-        if (req.containerSeek && req.startMs > 0) {
+        const int64_t targetMs = req.scheduledSeekMs ? req.scheduledSeekMs() : req.startMs;
+        if (req.scheduledSeekMs && targetMs < 0) {
+            err = "scheduled row ended during open";
+            return false;
+        }
+        if ((req.containerSeek || req.scheduledSeekMs) && targetMs > 0) {
             // Absolute container time, not media time. seekInputToMs uses AV_TIME_BASE
             // and AVSEEK_FLAG_BACKWARD, so a start_time near 0 lands on the keyframe
             // the session rig models.
             const int64_t bytesBeforeSeek = (usedHeaderIo && fmt_ && fmt_->pb) ? fmt_->pb->bytes_read : 0;
             const auto seekT0 = std::chrono::steady_clock::now();
-            if ((r = gcast::seekInputToMs(fmt_, req.startMs)) < 0) {
+            if ((r = gcast::seekInputToMs(fmt_, targetMs)) < 0) {
                 err = "seek: " + avErr(r);
                 return false;
             }
@@ -642,10 +708,10 @@ public:
                 std::fprintf(stderr,
                              "misterplexd: spelunkr header-cache seek start_ms=%lld "
                              "bytes_read=%lld seek_bytes=%lld elapsed_ms=%.1f\n",
-                             (long long)req.startMs, (long long)bytesAfterSeek,
+                             (long long)targetMs, (long long)bytesAfterSeek,
                              (long long)(bytesAfterSeek - bytesBeforeSeek), ms);
             }
-            if (fmtA_ && (r = gcast::seekInputToMs(fmtA_, req.startMs)) < 0) {
+            if (fmtA_ && (r = gcast::seekInputToMs(fmtA_, targetMs)) < 0) {
                 err = "audio seek: " + avErr(r);
                 return false;
             }

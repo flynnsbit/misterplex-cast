@@ -41,6 +41,7 @@ struct PlayRequest {
     unsigned firstPictureAttempt = 0;  // nonzero: watchdog recovery, not natural EOF
     unsigned failedSkips = 0;  // P2 11-10 nonzero: skip endedItemIndex after a mid-play failure / advance timeout
     int requestedItemIndex = -1;  // warm-header retry: land this exact item in a fresh generation
+    bool viewerTune = false;  // explicit zap or guide selection, never inherited by the next row
 };
 
 // Identity of a playing / failing item, so a remapped successor can find it
@@ -143,17 +144,6 @@ private:
     std::atomic<int> idx_{-1};  // GH#411: unset, not channel 0. Up from 0 is CH 8.
 };
 
-struct GuideRow {
-    int dial = 0;
-    std::string id;
-    std::string name;
-    std::string nowTitle;
-    std::string nextTitle;
-    std::string section;
-    int remainingMin = -1;
-    int progressPct = -1;
-};
-
 class Session {
 public:
     Lineup lineup;
@@ -161,7 +151,7 @@ public:
     TvState tv;
     bool guideOpen = false;
     int guideCursor = -1;  // GH#411: unset, matching tv.index(); pad must not wrap onto slot 0/CH 8
-    int guideViewStart = 0;  // first visible row index; Left/Right page by kSpelunkrGuidePageRows
+    int guideViewStart = 0;  // first visible row index, paged by the shoulder buttons
     // N16: consecutive "this channel has no next item" skips onto a neighbour channel. Reset by any user zap /
     // guide tune and by a held picture (main loop).
     unsigned channelFailSkips = 0;
@@ -241,6 +231,15 @@ public:
         guideCursor = idx;
         return t;
     }
+    // A pinned dial alone can be the startup selection or a failed tune.
+    // Only dismiss OK on the current row while it is playing or opening.
+    bool closeGuideIfActive(bool active) {
+        if (!guideOpen || !active || guideCursor < 0 || guideCursor != tv.index())
+            return false;
+        guideOpen = false;
+        return true;
+    }
+
     // Bump generation and move the dial without waiting on a manifest GET.
     TuneResult selectIndex(int idx) {
         TuneResult t;
@@ -342,36 +341,6 @@ public:
             syncGuideViewToCursor(pageRows);
         else
             guideViewStart = 0;
-    }
-    std::vector<GuideRow> guideRows(int64_t nowMs) const {
-        std::vector<GuideRow> rows;
-        rows.reserve(lineup.channels.size());
-        for (size_t i = 0; i < lineup.channels.size(); ++i) {
-            GuideRow r;
-            r.dial = lineup.channels[i].dial;
-            r.id = lineup.channels[i].id;
-            r.name = lineup.channels[i].name;
-            r.section = lineup.channels[i].section;
-            if (hasManifest(static_cast<int>(i))) {
-                const NowPlaying np = nowPlayingOrFirst(lineup.channels[i], mans[i], nowMs);
-                if (np.ok) {
-                    r.nowTitle = np.title;
-                    if (!np.firstItemFallback && np.durationMs > 0) {
-                        const int64_t remMs = std::max<int64_t>(0, np.remainingMs);
-                        r.remainingMin = static_cast<int>((remMs + 59999) / 60000);
-                        r.progressPct =
-                            static_cast<int>(std::clamp<int64_t>((np.offsetMs * 100) / np.durationMs, 0, 100));
-                    }
-                    if (mans[i].items.size() > 1) {
-                        const NowPlaying nxt = skipToNextItem(lineup.channels[i], mans[i], np, nowMs);
-                        if (nxt.ok && nxt.itemIndex != np.itemIndex && !nxt.title.empty())
-                            r.nextTitle = nxt.title;
-                    }
-                }
-            }
-            rows.push_back(std::move(r));
-        }
-        return rows;
     }
 };
 
@@ -495,6 +464,8 @@ inline NowPlaying nextAfterFirstPictureTimeout(const Channel& ch, const Manifest
                                                const std::string& endedId = {},
                                                const std::string& endedFile = {},
                                                const std::string& endedUrl = {}) {
+    if (!man.dayPath.empty())
+        return nextAfterEof(ch, man, nowPlayingOrFirst(ch, man, nowMs), failedItemIndex, nowMs);
     // Visit at most one manifest's worth of failed pictures, then show an error.
     const int idx = effectiveEndedItemIndex(man, failedItemIndex, endedId, endedFile, endedUrl);
     if (idx < 0 || idx >= static_cast<int>(man.items.size()) ||
@@ -550,7 +521,8 @@ inline NowPlaying nextAfterFailedItem(const Channel& ch, const Manifest& man, in
 // or the budget is spent: the caller lands on the clean error.
 inline constexpr unsigned kChannelSkipMax = 3;
 inline bool channelHasNoNextItem(const Manifest& man, unsigned failedSkips) {
-    return man.items.size() <= 1 || failedSkips >= man.items.size();
+    // A timetable owns its next boundary, including a day with one long show.
+    return man.dayPath.empty() && (man.items.size() <= 1 || failedSkips >= man.items.size());
 }
 inline PlayRequest advanceAfterFailedItem(Session& session, uint64_t generation, int failedItemIndex,
                                           unsigned failedSkips) {
@@ -639,15 +611,16 @@ struct FailedItemSkip {
     unsigned failedSkips = 0;  // already incremented for this failure
     std::string why;
     ItemIdent ident;  // the failing item, not necessarily the last one that actually played
+    bool sourceError = false;
 };
 
 // Play-thread / play-job -> main-loop handoff (never takes tvMu on the play thread, browse-lane P1-2).
 class FailedItemHandoff {
 public:
     void post(uint64_t generation, int itemIndex, unsigned priorSkips, std::string why,
-              ItemIdent ident = {}) {
+              ItemIdent ident = {}, bool sourceError = false) {
         std::lock_guard<std::mutex> lock(mu_);
-        pending_ = {generation, itemIndex, priorSkips + 1, std::move(why), std::move(ident)};
+        pending_ = {generation, itemIndex, priorSkips + 1, std::move(why), std::move(ident), sourceError};
     }
     FailedItemSkip take() {
         std::lock_guard<std::mutex> lock(mu_);
@@ -741,7 +714,8 @@ inline void abandonDeferredResume(bool& awaiting, ClearChrome&& clearChrome) {
 // ALWAYS lands on the guide (empty PlayRequest), even when SPELUNKR_LAST_CHANNEL is set.
 inline PlayRequest resumeCurrentOrLast(Session& session, const std::string& lastId,
                                        bool preferCurrentDial = true) {
-    session.guideOpen = false;
+    if (session.guideOpen)
+        return {};
     int idx = -1;
     if (preferCurrentDial) {
         idx = session.tv.index();
@@ -786,7 +760,7 @@ struct ResumeChrome {
 
 inline ResumeChrome resumeChromeToArm(const Session& s, const std::string& lastId, bool coreOpen,
                                       bool hadCoreOpenOnce, bool armed, bool uiPending) {
-    if (coreOpen || (armed && uiPending))
+    if (s.guideOpen || coreOpen || (armed && uiPending))
         return {};
     const int idx = resumeIndexPreview(s, lastId, hadCoreOpenOnce);
     if (idx < 0)

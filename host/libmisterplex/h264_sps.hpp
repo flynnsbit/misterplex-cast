@@ -17,6 +17,7 @@ struct SpsInfo {
     bool aspectInfo = false;   // aspect_ratio_info_present_flag
     uint8_t aspectIdc = 0;     // 0 Unspecified, 1 square, ... 255 Extended_SAR
     uint16_t sarW = 0, sarH = 0;
+    bool mbaff = false;
     // the SPS states a sample aspect (anything but Unspecified)
     bool hasAspect() const { return vuiPresent && aspectInfo && aspectIdc != 0 && (aspectIdc != 255 || (sarW && sarH)); }
 };
@@ -147,7 +148,7 @@ inline SpsInfo parseSpsRbsp(const uint8_t* payload, size_t len) {
     uint32_t h_map = br.ue() + 1;
     uint32_t frame_mbs_only = br.u(1);
     if (!frame_mbs_only)
-        br.u(1);
+        out.mbaff = br.u(1) != 0; // mb_adaptive_frame_field_flag
     br.u(1); // direct_8x8_inference_flag
     uint32_t crop = br.u(1);
     uint32_t w = w_mbs * 16;

@@ -390,7 +390,9 @@ public:
     bool pushAirplayMirrorPcm(const uint8_t* pcm, size_t len);
     // Direct RAOP audio-only session on OwenbRing (low-latency PCM + raster-matched black IDR + Now Playing OSD).
     // Bypasses /raop.wav, airplay_xcode.py, ffprobe, and ffmpeg completely.
-    bool beginAirplayAudioSession();
+    bool beginAirplayAudioSession() { return beginDirectAudioSession(false); }
+    bool beginDirectAudioSession(bool stationMusic);
+    bool pushStationVideo(const uint8_t* annexb, size_t len);
     bool pushAirplayAudioPcm(const uint8_t* pcm, size_t len);
     void flushAirplayAudioPcm();
     void endAirplayAudioSession();
@@ -465,19 +467,26 @@ public:
     bool spelunkrDeferResume() const { return spelunkrDeferResume_.load(std::memory_order_acquire); }
     void showSpelunkrLanding();
     void setSpelunkrGuideOpen(bool on) { spelunkrGuideOpen_.store(on); }
-    void setSpelunkrCmd(std::function<void(PlaybackCommand)> f) {
+    // Hand off an early guide request atomically with installing the handler.
+    bool setSpelunkrCmd(std::function<void(PlaybackCommand)> f) {
         std::lock_guard<std::mutex> lock(spelunkrCmdMu_);
+        const bool open = f && startupGuide_;
+        startupGuide_ = false;
         spelunkrCmd_ = std::move(f);
+        return open;
     }
     void handlePlaybackInput(PlaybackCommand command) { dispatchPlaybackInput(command); }
     // OSD on the loaded owenb overlay (withObUi is private). Uses the overlay
     // steady clock; a unix-epoch now would leave the banner up forever.
+    void showStationCard(const std::string& credit, const std::string& text, bool video);
     void showSpelunkrBanner(const std::string& dial, const std::string& name, const std::string& title,
                            bool tuning = false);
+    bool advanceSpelunkrDisplay(const std::string& dial, const std::string& description);
     void fillSpelunkrBannerTitle(const std::string& title, const std::string& name = {});
     void setSpelunkrBannerMeta(owenb_osd::GuideSource source, const std::string& nextTitle, int remainingMin,
                                int progressPct, const std::string& clockText);
-    void beginSpelunkrTune(uint64_t gen, const std::string &dial, const std::string &name);
+    void beginSpelunkrTune(uint64_t gen, const std::string &dial, const std::string &name,
+                           bool scheduledBreak = false);
     // Gen-matched: a newer tune's pending (different gen) is left alone.
     void clearSpelunkrPending(uint64_t gen);
     bool spelunkrUiPending();
@@ -555,7 +564,7 @@ public:
     void clearMarkers();
     void setMarkerAction(MarkerActionFn fn);
     bool markerSuppressEof() const;
-    int64_t mediaMs() const;
+    int64_t mediaMs(bool* measured = nullptr) const;
     void seekMarker(int64_t ms);
     // CHAPTERS on: the PMS chapter list for the play that just resolved.
     // Off: clearChapters drops a list from earlier in this process. The menu
@@ -766,8 +775,9 @@ public:
         std::string reason;       // printed after "gate fallback: " in resolve's r.detail
         std::string row;          // R2 or R6
     };
-    // P2 11-10: Spelunkr mid-play failure -> true when main will skip the item with a banner.
-    void setSpelunkrPlayFailedHandler(std::function<bool(const std::string&)> h) {
+    // Pass the failing session generation and source/decoder distinction to the TV loop.
+    using SpelunkrFailure = std::function<bool(uint64_t, bool, const std::string&)>;
+    void setSpelunkrPlayFailedHandler(SpelunkrFailure h) {
         spelunkrPlayFailed_ = std::move(h);
     }
     void setGateFallbackHandler(std::function<void(const GateFallbackRequest&)> h) {
@@ -820,7 +830,8 @@ public:
         int64_t headerCacheSize = -1, const std::string& headerCacheEtag = {},
         uint64_t logGen = 0, int logAttempt = 0, int64_t timeoutMs = -1,
         std::shared_ptr<std::atomic<int64_t>> zapRestartExtraMs = {},
-        std::function<bool()> extendOnProgress = {});
+        std::function<bool()> extendOnProgress = {},
+        std::function<int64_t()> scheduledSeekMs = {});
     bool sourceInterlaced() const { return sourceInterlaced_; }
     uint32_t coreId480i() const { return coreId480i_; }
     uint32_t coreId240p() const { return coreId240p_; }
@@ -1034,6 +1045,7 @@ private:
     std::atomic<int> spelunkrOsdAspect_{-1};  // -1 off, 1=4:3, 2=16:9
     std::atomic<bool> spelunkrGuideOpen_{false};
     std::mutex spelunkrCmdMu_;
+    bool startupGuide_ = false;  // under spelunkrCmdMu_
     std::function<void(PlaybackCommand)> spelunkrCmd_;
     bool spelunkrBannerPending_ = false;   // under obMu_; flush when ob_ is created
     std::string spelunkrBannerDial_;
@@ -1575,7 +1587,7 @@ private:
     // SPS-gate L3. gateCtx_, gateFallbackPending_ and gateFallbackEpoch_ are guarded by mu_; gateErrorText_ by
     // gateErrMu_ (its own lock: the idle painters read it under presentMu_/r1PaintMu_).
     std::function<void(const GateFallbackRequest&)> gateFallbackHandler_;
-    std::function<bool(const std::string&)> spelunkrPlayFailed_;   // P2 11-10; set once before plays
+    SpelunkrFailure spelunkrPlayFailed_;   // P2 11-10; set once before plays
     gate::GatePlayContext gateCtx_;
     std::optional<GateFallbackRequest> gateFallbackPending_;
     uint64_t gateFallbackEpoch_ = 0;

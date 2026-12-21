@@ -19,6 +19,9 @@ extern "C" {
 namespace misterplex {
 
 #ifndef MPX_HAVE_LIBAV
+std::vector<uint8_t> stationDecodePcm(const uint8_t*, std::size_t, int64_t, int64_t, bool) {
+    return {};
+}
 std::vector<uint8_t> themeDecodePcm(const uint8_t*, std::size_t) {
     return {};
 }
@@ -65,7 +68,8 @@ int64_t memSeek(void* opaque, int64_t offset, int whence) {
 
 } // namespace
 
-std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
+static std::vector<uint8_t> decodePcm(const uint8_t* data, std::size_t n, std::size_t limit,
+                                      int64_t startMs, const char* format) {
 #ifdef MUT_THEME_DECODE_PASSTHROUGH
     if (!data || n == 0)
         return {};
@@ -74,7 +78,8 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
     if (!data || n < 16)
         return {};
 
-    av_log_set_level(AV_LOG_ERROR);
+    if (!format)
+        av_log_set_level(AV_LOG_ERROR);
 
     MemBuf mem{data, n, 0};
     constexpr int kIo = 4096;
@@ -116,7 +121,8 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
         }
     };
 
-    if (avformat_open_input(&fmt, nullptr, nullptr, nullptr) < 0) {
+    const auto* input = format ? av_find_input_format(format) : nullptr;
+    if ((format && !input) || avformat_open_input(&fmt, nullptr, input, nullptr) < 0) {
         cleanup();
         return {};
     }
@@ -141,6 +147,18 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
         return {};
     }
 
+    // Include a short preroll for the MP3 bit reservoir and trim to the cue.
+    int64_t trim = startMs * 48;
+    if (startMs > 500) {
+        const auto target = av_rescale_q(startMs - 500, AVRational{1, 1000}, st->time_base);
+        if (av_seek_frame(fmt, best, target, AVSEEK_FLAG_BACKWARD) < 0) {
+            cleanup();
+            return {};
+        }
+        avcodec_flush_buffers(dec);
+        trim = 500 * 48;
+    }
+    bool first = true;
     pkt = av_packet_alloc();
     frame = av_frame_alloc();
     if (!pkt || !frame) {
@@ -170,15 +188,24 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
             swr_convert(swr, &dst, cap, const_cast<const uint8_t**>(fr->extended_data), fr->nb_samples);
         if (samples < 0)
             return false;
-        const std::size_t bytes = static_cast<std::size_t>(samples) * 4;
+        if (first && startMs > 500 && fr->pts != AV_NOPTS_VALUE) {
+            const auto pts = av_rescale_q(fr->pts, st->time_base, AVRational{1, 48000});
+            if (pts >= (startMs - 1500) * 48 && pts <= startMs * 48)
+                trim = startMs * 48 - pts;
+        }
+        first = false;
+        const auto skip = std::min<int64_t>(trim, samples);
+        trim -= skip;
+        const auto begin = chunk.begin() + skip * 4;
+        const std::size_t bytes = static_cast<std::size_t>(samples - skip) * 4;
 #ifdef MUT_THEME_DECODE_NO_CAP
-        pcm.insert(pcm.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(bytes));
+        pcm.insert(pcm.end(), begin, begin + static_cast<std::ptrdiff_t>(bytes));
         return true;
 #else
-        const std::size_t room = kThemePcmByteCap - pcm.size();
+        const std::size_t room = limit - pcm.size();
         const std::size_t take = std::min(bytes, room);
-        pcm.insert(pcm.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(take));
-        return pcm.size() < kThemePcmByteCap;
+        pcm.insert(pcm.end(), begin, begin + static_cast<std::ptrdiff_t>(take));
+        return pcm.size() < limit;
 #endif
     };
 
@@ -197,11 +224,11 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
         while (avcodec_receive_frame(dec, frame) == 0) {
             if (!appendFrame(frame)) {
                 cleanup();
-                if (pcm.size() >= kThemePcmByteCap)
+                if (pcm.size() >= limit)
                     return pcm;
                 return {};
             }
-            if (pcm.size() >= kThemePcmByteCap) {
+            if (pcm.size() >= limit) {
                 cleanup();
                 return pcm;
             }
@@ -209,7 +236,7 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
     }
     avcodec_send_packet(dec, nullptr);
     while (avcodec_receive_frame(dec, frame) == 0) {
-        if (!appendFrame(frame) || pcm.size() >= kThemePcmByteCap)
+        if (!appendFrame(frame) || pcm.size() >= limit)
             break;
     }
     cleanup();
@@ -220,6 +247,16 @@ std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
 #endif
 }
 
+std::vector<uint8_t> themeDecodePcm(const uint8_t* data, std::size_t n) {
+    return decodePcm(data, n, kThemePcmByteCap, 0, nullptr);
+}
+
+std::vector<uint8_t> stationDecodePcm(const uint8_t* data, std::size_t n, int64_t startMs,
+                                      int64_t lengthMs, bool m4a) {
+    if (startMs < 0 || startMs > 86400000 || lengthMs <= 0 || lengthMs > 65000)
+        return {};
+    return decodePcm(data, n, lengthMs * 192, startMs, m4a ? "mov" : "mp3");
+}
 #endif
 
 } // namespace misterplex
